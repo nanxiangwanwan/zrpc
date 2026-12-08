@@ -39,7 +39,7 @@ defer rpc.Close()
 Addr 优先；端口 0 自动分配。Addr 为空时，PortRange（例如 10000-10100）选择局域网 IPv4 和可用端口。
 0.0.0.0 或 :: 监听时自动注册局域网 IPv4。
 AdvertiseAddr 可覆盖注册地址，端口 0 使用实际监听端口。公网 NAT 端口映射须自行配置。
-Redis 默认 Hash zrpc:servers，字段为服务器名称，值为 JSON（name、group、addr、startTime、fingerprint、instanceId，时间为 Unix 毫秒）。新版可以读取旧纯地址记录（组为空、启动时间为 0）；旧版无法读取新版 JSON，请协调升级。旧自定义 Registry 仍可用于不分组服务，但不提供组及启动时间；完整信息请实现 InfoRegistry。
+Redis 默认 Hash zrpc:servers，字段为服务器名称，值为 JSON（name、group、addr、startTime、fingerprint、instanceId，时间为 Unix 毫秒）。新版可以读取旧纯地址记录（组为空、启动时间为 0）；旧版无法读取新版 JSON，请协调升级。自定义注册中心必须实现 InfoRegistry，并保证同名注册原子拒绝。
 
 ## 通信
 
@@ -95,7 +95,7 @@ Redis/InfoRegistry 是信任来源，必须限制写权限、保护访问链路�
 
 ## 第一版限制
 
-- Redis Hash 正常退出时比较完整注册记录注销，不设 TTL 以避免网络分区期间同名启动。异常宕机残留记录需确认旧进程已停止后人工清除。
+- Redis Hash 正常退出时先停止服务，再比较完整注册记录注销，不设 TTL 以避免网络分区期间同名启动。异常宕机残留记录需确认旧进程已停止后人工清除。
 - 以服务器名称作为唯一逻辑身份，不支持多个同名实例同时保持认证。
 - 自动重连后由下一次发送触发认证；连接不可用时下次调用重新解析地址。
 - 未实现异步队列、广播、负载均衡、自动业务重试。

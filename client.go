@@ -49,7 +49,8 @@ func(r *RPC)getClient(ctx context.Context,name string)(*clientItem,error){
   shared,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout)
   flight=&clientFlight{done:make(chan struct{}),cancel:cancel}
   r.flights[name]=flight
-  go r.connectClient(shared,name,flight)
+  r.flightWG.Add(1)
+  go func(){defer r.flightWG.Done();r.connectClient(shared,name,flight)}()
  }
  r.clientMu.Unlock()
  select{
@@ -78,8 +79,8 @@ func(r *RPC)connectClient(ctx context.Context,name string,flight *clientFlight){
 
 func(r *RPC)createClient(ctx context.Context,name string)(*clientItem,error){
  info,err:=r.lookupServer(ctx,name);if err!=nil{return nil,err}
- r.lifeMu.Lock();local:=r.localCertificate;closed:=r.closed;r.lifeMu.Unlock()
- if closed{return nil,errors.New("RPC 已关闭")}
+ r.lifeMu.Lock();local:=r.localCertificate;closed,started:=r.closed,r.started;r.lifeMu.Unlock()
+ if closed||!started{return nil,errors.New("RPC 未启动或已关闭")}
  creds,err:=peerCredentials(name,info.Fingerprint,r.cfg.TLS,local);if err!=nil{return nil,err}
  statsHandler:=&clientStats{}
  wire:=r.cfg.MaxDataBytes+64*1024
