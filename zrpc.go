@@ -51,7 +51,10 @@ type RPC struct {
 
  clientMu sync.Mutex
  clients map[string]*clientItem
+ flights map[string]*clientFlight
  clientsClosed bool
+ registryCancel context.CancelFunc
+ registryDone chan struct{}
 }
 
 // New 校验配置并构建实例，Start 才实际监听和注册。
@@ -61,10 +64,10 @@ func New(c Config,opts ...Option)(*RPC,error){
  if o.logger==nil{o.logger=slog.Default()}
  n:=0;if o.registry!=nil{n++};if o.redis!=nil{n++};if c.Redis!=nil{n++}
  if n!=1{return nil,errors.New("必须且只能配置一种 Registry、Redis 实例或 Redis 配置")}
- r:=&RPC{cfg:c,opts:o,logger:o.logger,handlers:make(map[string]MessageHandler),sessions:make(map[string]*connState),clients:make(map[string]*clientItem),done:make(chan struct{}),auth:func(context.Context,*pb.SendMessageRequest)bool{return true},connectAuth:defaultConnectAuthHandler}
+ r:=&RPC{cfg:c,opts:o,logger:o.logger,handlers:make(map[string]MessageHandler),sessions:make(map[string]*connState),clients:make(map[string]*clientItem),flights:make(map[string]*clientFlight),done:make(chan struct{}),auth:func(context.Context,*pb.SendMessageRequest)bool{return true},connectAuth:defaultConnectAuthHandler}
  switch {case o.registry!=nil:r.registry=o.registry
  case o.redis!=nil:r.registry=NewRedisRegistry(o.redis,c.RegistryKey)
- default:if c.Redis.Addr==""{return nil,errors.New("Redis.Addr 不能为空")};r.owned=redis.NewClient(&redis.Options{Addr:c.Redis.Addr,Password:c.Redis.Password,DB:c.Redis.DB});r.registry=NewRedisRegistry(r.owned,c.RegistryKey)}
+ default:if c.Redis.Addr==""{return nil,errors.New("Redis.Addr 不能为空")};r.owned=redis.NewClient(&redis.Options{Addr:c.Redis.Addr,Password:c.Redis.Password,DB:c.Redis.DB,MaxRetries:3,MinRetryBackoff:20*time.Millisecond,MaxRetryBackoff:500*time.Millisecond});r.registry=NewRedisRegistry(r.owned,c.RegistryKey)}
  if _,ok:=r.registry.(InfoRegistry);!ok&&(c.Group!=""||c.TLS){return nil,errors.New("配置 Group 或 TLS 时自定义 Registry 必须实现 InfoRegistry")}
  return r,nil
 }
@@ -93,12 +96,17 @@ func(r *RPC)Start()error{
  pb.RegisterMessageServiceServer(s,r);healthpb.RegisterHealthServer(s,h)
  h.SetServingStatus("",healthpb.HealthCheckResponse_SERVING)
  ctx,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout);defer cancel()
- info:=ServerInfo{Name:r.cfg.Name,Group:r.cfg.Group,Addr:addr,StartTime:time.Now().UnixMilli(),Fingerprint:fingerprint}
+ instanceID,e:=randomSign();if e!=nil{l.Close();s.Stop();return e}
+ info:=ServerInfo{Name:r.cfg.Name,Group:r.cfg.Group,Addr:addr,StartTime:time.Now().UnixMilli(),Fingerprint:fingerprint,InstanceID:instanceID}
  if reg,ok:=r.registry.(InfoRegistry);ok{err=reg.RegisterInfo(ctx,info)}else{err=r.registry.Register(ctx,info.Name,info.Addr)}
  if err!=nil{l.Close();s.Stop();return fmt.Errorf("注册服务器失败: %w",err)}
  r.registered=info
  r.localCertificate=localCertificate
  r.listener=l;r.server=s;r.health=h;r.addr=l.Addr().String();r.advertised=addr;r.started=true
+ if reg,ok:=r.registry.(*redisRegistry);ok{
+  watchCtx,stop:=context.WithCancel(context.Background());r.registryCancel=stop;r.registryDone=make(chan struct{})
+  go r.watchRegistry(watchCtx,reg,info,r.registryDone)
+ }
  go func(){
   defer close(r.done)
   if err:=s.Serve(l);err!=nil&&!errors.Is(err,grpc.ErrServerStopped)&&!errors.Is(err,net.ErrClosed){r.logger.Error("gRPC 服务退出","err",err)}
@@ -116,14 +124,17 @@ func(r *RPC)Close()error{
  r.lifeMu.Lock()
  if r.closed{r.lifeMu.Unlock();return nil};r.closed=true
  s,h,l,info,started:=r.server,r.health,r.listener,r.registered,r.started
+ stop,watchDone:=r.registryCancel,r.registryDone
  r.lifeMu.Unlock()
+ if stop!=nil{stop();<-watchDone}
  var out error
  if started{
   ctx,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout)
   if reg,ok:=r.registry.(InfoRegistry);ok{out=reg.UnregisterInfo(ctx,info)}else{out=r.registry.Unregister(ctx,info.Name,info.Addr)};cancel()
  }
- r.clientMu.Lock();r.clientsClosed=true;clients:=r.clients;r.clients=make(map[string]*clientItem);r.clientMu.Unlock()
+ r.clientMu.Lock();r.clientsClosed=true;clients:=r.clients;r.clients=make(map[string]*clientItem);flights:=r.flights;r.flights=make(map[string]*clientFlight);for _,flight:=range flights{flight.cancel()};r.clientMu.Unlock()
  for _,c:=range clients{_ = c.conn.Close()}
+ for _,flight:=range flights{<-flight.done}
  if h!=nil{h.Shutdown()}
  if s!=nil{
   stopped:=make(chan struct{});go func(){s.GracefulStop();close(stopped)}()

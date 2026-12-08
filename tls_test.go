@@ -43,12 +43,12 @@ func TestTLSRegistryConnections(t *testing.T){
  if _,e:=plain.Ping("b");e==nil{t.Fatal("client without TLS certificate accepted")}
  a.Disconnect("b")
  bad:=*bi;bad.Fingerprint=strings.Repeat("0",64)
- if e:=reg.RegisterInfo(context.Background(),bad);e!=nil{t.Fatal(e)}
+ reg.mu.Lock();reg.entries["b"]=bad;reg.mu.Unlock()
  if _,e:=a.Ping("b");e==nil{t.Fatal("wrong fingerprint accepted")}
  bad.Fingerprint="invalid"
- if e:=reg.RegisterInfo(context.Background(),bad);e!=nil{t.Fatal(e)}
+ reg.mu.Lock();reg.entries["b"]=bad;reg.mu.Unlock()
  if _,e:=a.Ping("b");e==nil{t.Fatal("invalid fingerprint accepted")}
- if e:=reg.RegisterInfo(context.Background(),*bi);e!=nil{t.Fatal(e)}
+ reg.mu.Lock();reg.entries["b"]=*bi;reg.mu.Unlock()
  if _,e:=a.Ping("b");e!=nil{t.Fatal(e)}
 }
 

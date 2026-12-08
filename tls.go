@@ -21,7 +21,7 @@ import (
  "google.golang.org/grpc/peer"
 )
 
-const certLifetime = 365 * 24 * time.Hour
+// X.509 requires validity fields, but pinned process identities have no runtime expiry policy.
 
 // newTLSIdentity 为本次启动创建独立的内存证书和私钥，不读写文件。
 func newTLSIdentity(name string)(*tls.Config,string,error){
@@ -32,7 +32,7 @@ func newTLSIdentity(name string)(*tls.Config,string,error){
  now:=time.Now()
  tmpl:=&x509.Certificate{
   SerialNumber:serial,Subject:pkix.Name{CommonName:name},
-  NotBefore:now.Add(-5*time.Minute),NotAfter:now.Add(certLifetime),
+  NotBefore:now.Add(-5*time.Minute),NotAfter:time.Date(9999,12,31,23,59,59,0,time.UTC),
   KeyUsage:x509.KeyUsageDigitalSignature,
   ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth,x509.ExtKeyUsageClientAuth},
   BasicConstraintsValid:true,
@@ -55,14 +55,12 @@ func decodeFingerprint(fingerprint string)([]byte,error){
  return expected,nil
 }
 
-// verifyPinnedCertificate 对照可信注册记录验证证书身份、指纹、有效期及用途。
+// verifyPinnedCertificate 对照可信注册记录验证证书身份、指纹及用途。
 // TLS 握手另外验证对端持有对应私钥。
 func verifyPinnedCertificate(cert *x509.Certificate,name string,expected []byte,usage x509.ExtKeyUsage)error{
  if cert.Subject.CommonName!=name||name==""{return errors.New("证书服务器名称不匹配")}
  actual:=sha256.Sum256(cert.Raw)
  if subtle.ConstantTimeCompare(actual[:],expected)!=1{return errors.New("服务器证书指纹不匹配")}
- now:=time.Now()
- if now.Before(cert.NotBefore)||!now.Before(cert.NotAfter){return errors.New("服务器证书不在有效期内")}
  if !hasCertUsage(cert,usage){return errors.New("服务器证书用途不匹配")}
  return nil
 }

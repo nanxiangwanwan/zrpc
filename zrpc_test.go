@@ -107,6 +107,8 @@ func TestRegistryInfoCompatibility(t *testing.T){
  old:=ServerInfo{Name:"game",Group:"game",Addr:"127.0.0.1:1234",StartTime:1}
  fresh:=old;fresh.StartTime=2
  if e:=reg.RegisterInfo(ctx,old);e!=nil{t.Fatal(e)}
+ if e:=reg.RegisterInfo(ctx,fresh);e==nil{t.Fatal("duplicate accepted")}
+ if e:=reg.UnregisterInfo(ctx,old);e!=nil{t.Fatal(e)}
  if e:=reg.RegisterInfo(ctx,fresh);e!=nil{t.Fatal(e)}
  if e:=reg.UnregisterInfo(ctx,old);e!=nil{t.Fatal(e)}
  got,e:=reg.GetInfo(ctx,"game");if e!=nil||got!=fresh{t.Fatalf("new record deleted: %v %v",got,e)}

@@ -19,7 +19,11 @@ type ServerInfo struct {
  Addr string `json:"addr"`
  StartTime int64 `json:"startTime"`
  Fingerprint string `json:"fingerprint"` // SHA-256 证书指纹，空表示明文
+ InstanceID string `json:"instanceId"` // 每次启动随机生成，用于注册归属检查
 }
+
+// ErrDuplicateServer 表示服务器名称已被占用。
+var ErrDuplicateServer = errors.New("服务器名称已存在")
 
 // Registry 服务发现接口。自定义旧实现可继续用于不分组的服务。
 type Registry interface {
@@ -67,7 +71,11 @@ func NewRedisRegistry(client redis.UniversalClient,key string) InfoRegistry {
 func(r *redisRegistry)Register(ctx context.Context,name,addr string)error{return r.RegisterInfo(ctx,ServerInfo{Name:name,Addr:addr})}
 func(r *redisRegistry)RegisterInfo(ctx context.Context,info ServerInfo)error{
  b,err:=json.Marshal(info);if err!=nil{return err}
- return r.client.HSet(ctx,r.key,info.Name,b).Err()
+ // 原子拒绝同名；相同实例的重试和恢复是幂等的。
+ n,err:=r.client.Eval(ctx,"local v=redis.call('HGET',KEYS[1],ARGV[1]); if not v then redis.call('HSET',KEYS[1],ARGV[1],ARGV[2]); return 1 end; if ARGV[3] ~= '' and v == ARGV[2] then return 1 end; return 0",[]string{r.key},info.Name,string(b),info.InstanceID).Int()
+ if err!=nil{return err}
+ if n==0{return fmt.Errorf("%w: %s",ErrDuplicateServer,info.Name)}
+ return nil
 }
 func(r *redisRegistry)Unregister(ctx context.Context,name,addr string)error{
  // 兼容旧调用：原子比较地址。RPC 实例关闭使用更严格的 UnregisterInfo。
@@ -100,7 +108,7 @@ type MemoryRegistry struct {mu sync.RWMutex; entries map[string]ServerInfo}
 func NewMemoryRegistry()*MemoryRegistry{return &MemoryRegistry{entries:make(map[string]ServerInfo)}}
 func(r *MemoryRegistry)Register(ctx context.Context,name,addr string)error{return r.RegisterInfo(ctx,ServerInfo{Name:name,Addr:addr})}
 func(r *MemoryRegistry)RegisterInfo(_ context.Context,info ServerInfo)error{
- r.mu.Lock();defer r.mu.Unlock();if r.entries==nil{r.entries=make(map[string]ServerInfo)};r.entries[info.Name]=info;return nil
+ r.mu.Lock();defer r.mu.Unlock();if r.entries==nil{r.entries=make(map[string]ServerInfo)};if current,ok:=r.entries[info.Name];ok{if info.InstanceID!=""&&current==info{return nil};return fmt.Errorf("%w: %s",ErrDuplicateServer,info.Name)};r.entries[info.Name]=info;return nil
 }
 func(r *MemoryRegistry)Unregister(_ context.Context,name,addr string)error{
  r.mu.Lock();defer r.mu.Unlock();if info,ok:=r.entries[name];ok&&info.Addr==addr{delete(r.entries,name)};return nil

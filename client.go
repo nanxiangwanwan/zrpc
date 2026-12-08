@@ -27,32 +27,65 @@ type clientItem struct {
  epoch uint64
 }
 
-// getClient 只在首次发送或连接失效时查询注册中心。
+type clientFlight struct{
+ done chan struct{}
+ cancel context.CancelFunc
+ item *clientItem
+ err error
+}
+
+// getClient 对同一目标合并发现、连接创建和首次认证；不同目标互不阻塞。
+// 每个调用者独立等待自己的 ctx，单个等待者取消不关闭共享连接。
 func(r *RPC)getClient(ctx context.Context,name string)(*clientItem,error){
+ if err:=ctx.Err();err!=nil{return nil,err}
  r.clientMu.Lock()
  if r.clientsClosed{r.clientMu.Unlock();return nil,errors.New("RPC 已关闭")}
  if item:=r.clients[name];item!=nil{
-  // A previously authenticated channel that lost its transport must rediscover
-  // the peer instead of reconnecting with the old certificate pin.
   if !item.stats.disconnected.Load(){r.clientMu.Unlock();return item,nil}
   delete(r.clients,name);_ = item.conn.Close()
  }
+ flight:=r.flights[name]
+ if flight==nil{
+  shared,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout)
+  flight=&clientFlight{done:make(chan struct{}),cancel:cancel}
+  r.flights[name]=flight
+  go r.connectClient(shared,name,flight)
+ }
  r.clientMu.Unlock()
+ select{
+ case <-ctx.Done():return nil,ctx.Err()
+ case <-flight.done:return flight.item,flight.err
+ }
+}
+
+func(r *RPC)connectClient(ctx context.Context,name string,flight *clientFlight){
+ defer flight.cancel()
+ item,err:=r.createClient(ctx,name)
+ if err==nil{_,err=r.authenticate(ctx,name,item)}
+ r.clientMu.Lock()
+ defer r.clientMu.Unlock()
+ if r.clientsClosed||r.flights[name]!=flight||ctx.Err()!=nil{
+  if err==nil{err=errors.New("连接创建已取消")}
+ }
+ if err!=nil{
+  if item!=nil{_ = item.conn.Close()}
+  item=nil
+ }else{r.clients[name]=item}
+ if r.flights[name]==flight{delete(r.flights,name)}
+ flight.item,flight.err=item,err
+ close(flight.done)
+}
+
+func(r *RPC)createClient(ctx context.Context,name string)(*clientItem,error){
  info,err:=r.lookupServer(ctx,name);if err!=nil{return nil,err}
  r.lifeMu.Lock();local:=r.localCertificate;closed:=r.closed;r.lifeMu.Unlock()
  if closed{return nil,errors.New("RPC 已关闭")}
  creds,err:=peerCredentials(name,info.Fingerprint,r.cfg.TLS,local);if err!=nil{return nil,err}
- addr:=info.Addr
- r.clientMu.Lock();defer r.clientMu.Unlock()
- if r.clientsClosed{return nil,errors.New("RPC 已关闭")}
- if item:=r.clients[name];item!=nil{return item,nil}
  statsHandler:=&clientStats{}
  wire:=r.cfg.MaxDataBytes+64*1024
- conn,err:=grpc.NewClient(addr,grpc.WithTransportCredentials(creds),grpc.WithStatsHandler(statsHandler),grpc.WithDisableRetry(),grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(wire),grpc.MaxCallRecvMsgSize(wire)),grpc.WithKeepaliveParams(keepalive.ClientParameters{Time:30*time.Second,Timeout:10*time.Second,PermitWithoutStream:true}))
+ conn,err:=grpc.NewClient(info.Addr,grpc.WithTransportCredentials(creds),grpc.WithStatsHandler(statsHandler),grpc.WithDisableRetry(),grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(wire),grpc.MaxCallRecvMsgSize(wire)),grpc.WithKeepaliveParams(keepalive.ClientParameters{Time:30*time.Second,Timeout:10*time.Second,PermitWithoutStream:true}))
  if err!=nil{return nil,err}
- item:=&clientItem{addr:addr,conn:conn,client:pb.NewMessageServiceClient(conn),stats:statsHandler}
- r.clients[name]=item
- return item,nil
+ return &clientItem{addr:info.Addr,conn:conn,client:pb.NewMessageServiceClient(conn),stats:statsHandler},nil
 }
 func(r *RPC)dropClient(name string,item *clientItem){
  r.clientMu.Lock();defer r.clientMu.Unlock()
@@ -99,7 +132,7 @@ func(r *RPC)SendContext(ctx context.Context,server,event string,data []byte)(*pb
  item,err:=r.getClient(ctx,server);if err!=nil{return nil,err}
  // 只有认证阶段（尚未发送业务）失败时可以丢弃连接供下次重新发现。
  for attempt:=0;attempt<2;attempt++{
-  sign,e:=r.authenticate(ctx,server,item);if e!=nil{r.dropClient(server,item);return nil,e}
+  sign,e:=r.authenticate(ctx,server,item);if e!=nil{if ctx.Err()==nil||item.stats.disconnected.Load(){r.dropClient(server,item)};return nil,e}
   resp,e:=item.client.SendMessage(ctx,&pb.SendMessageRequest{Server:r.cfg.Name,Timestamp:time.Now().UnixMilli(),Event:event,Data:data,Sign:sign})
   if e!=nil{if status.Code(e)==codes.Unavailable{r.dropClient(server,item)};return nil,e}
   if resp.Code!=CodeUnauthorized{return resp,nil}
@@ -111,7 +144,13 @@ func(r *RPC)SendContext(ctx context.Context,server,event string,data []byte)(*pb
 }
 
 // Disconnect 主动关闭指定服务器的出站连接，下次发送重新认证。
-func(r *RPC)Disconnect(server string){r.clientMu.Lock();item:=r.clients[server];r.clientMu.Unlock();if item!=nil{r.dropClient(server,item)}}
+func(r *RPC)Disconnect(server string){
+ r.clientMu.Lock()
+ item:=r.clients[server];delete(r.clients,server)
+ if flight:=r.flights[server];flight!=nil{delete(r.flights,server);flight.cancel()}
+ r.clientMu.Unlock()
+ if item!=nil{_ = item.conn.Close()}
+}
 type PingResult struct {ServerName string `json:"serverName"`;Address string `json:"address"`;DurationMS int64 `json:"durationMS"`;Pong *Pong `json:"pong,omitempty"`;Error string `json:"error,omitempty"`}
 
 // GetServers 返回全部已注册的服务器信息，按名称排序。
