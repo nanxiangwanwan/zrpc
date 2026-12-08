@@ -62,7 +62,7 @@ func TestOptionalAESAndNonEmpty(t *testing.T){
   r,e:=New(Config{Name:name,Addr:"127.0.0.1:0",AESKey:key,SendTimeout:3*time.Second},WithRegistry(reg))
   if e!=nil{t.Fatal(e)};if e=r.Start();e!=nil{t.Fatal(e)};t.Cleanup(func(){_ = r.Close()});return r
  }
- a:=makeRPC("plain-a",nil);b:=makeRPC("plain-b",nil);c:=makeRPC("encrypted",[]byte("0123456789abcdef"))
+ a:=makeRPC("plain-a",nil);makeRPC("plain-b",nil);c:=makeRPC("encrypted",[]byte("0123456789abcdef"))
  if p,e:=a.Ping("plain-b");e!=nil||p.ServerTime==0{t.Fatalf("default plaintext ping: %v %v",p,e)}
  if _,e:=a.Ping("encrypted");e==nil{t.Fatal("plaintext accepted by encrypted peer")}
  if _,e:=c.Ping("plain-b");e==nil{t.Fatal("encrypted accepted by plaintext peer")}
