@@ -13,7 +13,19 @@ permissions:
 jobs:
   benchmark:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      ZRPC_BENCH_REDIS: 127.0.0.1:6379
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -29,11 +41,56 @@ jobs:
         run: go mod tidy
       - name: Unit tests and race detector
         run: go test -race -count=1 ./...
-      - name: Throughput benchmark
+      - name: Throughput benchmark (plaintext and mTLS)
         shell: bash
         run: |
           set -o pipefail
-          go test -run '^$' -bench '^BenchmarkThroughput$' -benchtime=2s -count=3 -benchmem -timeout=12m . | tee benchmark.txt
+          go test -run '^$' -bench '^BenchmarkThroughput$' -benchtime=2s -count=3 -benchmem -timeout=18m . | tee benchmark.txt
+      - name: New connection authentication benchmark
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -run '^
+        if: always()
+        shell: bash
+        run: |
+          if test -f benchmark.txt; then
+            echo '### RPC throughput (success/s; mean_us; failed_pct)' >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+            cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if test -f connections.txt; then
+            echo '### New connection authentication (connections/s; mean_us; p95_us; p99_us; failed_pct)' >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+            cat connections.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zrpc-throughput
+          path: |
+            benchmark.txt
+            connections.txt
+          if-no-files-found: ignore
+ -bench '^BenchmarkNewConnections
+        if: always()
+        shell: bash
+        run: |
+          if test -f benchmark.txt; then
+            echo '### RPC throughput (success/s; mean_us; failed_pct)' >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+            cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zrpc-throughput
+          path: benchmark.txt
+          if-no-files-found: ignore
+ -benchtime=2000x -count=3 -benchmem -timeout=12m . | tee connections.txt
       - name: Publish summary
         if: always()
         shell: bash
