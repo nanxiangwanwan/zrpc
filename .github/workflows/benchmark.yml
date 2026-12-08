@@ -1,0 +1,52 @@
+name: zrpc throughput
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/benchmark.yml'
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Environment
+        run: |
+          go version
+          lscpu
+          free -m
+      - name: Resolve dependencies
+        run: go mod tidy
+      - name: Unit tests and race detector
+        run: go test -race -count=1 ./...
+      - name: Throughput benchmark
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -run '^$' -bench '^BenchmarkThroughput$' -benchtime=2s -count=3 -benchmem -timeout=12m . | tee benchmark.txt
+      - name: Publish summary
+        if: always()
+        shell: bash
+        run: |
+          if test -f benchmark.txt; then
+            echo '### RPC throughput (success/s; mean_us; failed_pct)' >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+            cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zrpc-throughput
+          path: benchmark.txt
+          if-no-files-found: ignore
