@@ -58,16 +58,20 @@ func waitReady(ctx context.Context,c *grpc.ClientConn)error{
  if !c.WaitForStateChange(ctx,s){return ctx.Err()}
  }
 }
-func(r *RPC)authenticate(ctx context.Context,item *clientItem)(string,error){
+func(r *RPC)authenticate(ctx context.Context,server string,item *clientItem)(string,error){
  item.mu.Lock();defer item.mu.Unlock()
  if item.sign!=""&&item.epoch==item.stats.epoch.Load()&&item.conn.GetState()==connectivity.Ready{return item.sign,nil}
  if err:=waitReady(ctx,item.conn);err!=nil{return "",err}
  epoch:=item.stats.epoch.Load()
- req:=&pb.SendMessageRequest{Server:r.cfg.Name,Timestamp:time.Now().UnixMilli(),Event:EventHandshake,Sign:r.cfg.AuthSign}
- encrypted,err:=seal(r.aead,r.cfg.AuthData,aad(req,"request"));if err!=nil{return "",err};req.Data=encrypted
+ r.handlerMu.RLock();handler:=r.connectAuth;r.handlerMu.RUnlock()
+ data,err:=generateConnectAuth(handler,server);if err!=nil{return "",err}
+ if len(data)==0{return "",errors.New("匹配消息体不能为空")}
+ if len(data)>r.cfg.MaxDataBytes{return "",errors.New("匹配消息体过大")}
+ req:=&pb.SendMessageRequest{Server:r.cfg.Name,Timestamp:time.Now().UnixMilli(),Event:EventHandshake}
+ encoded,err:=packHandshake(r.aead,data,aad(req,"request"));if err!=nil{return "",err};req.Data=encoded
  resp,err:=item.client.SendMessage(ctx,req);if err!=nil{return "",err}
  if resp.Code!=CodeSuccess{return "",fmt.Errorf("匹配失败: %s",resp.Msg)}
- sign,err:=open(r.aead,resp.Data,aad(req,"response"));if err!=nil||len(sign)==0{return "",errors.New("无效匹配响应")}
+ sign,err:=unpackHandshake(r.aead,resp.Data,aad(req,"response"));if err!=nil||len(sign)==0{return "",errors.New("无效匹配响应")}
  if epoch!=item.stats.epoch.Load(){return "",errors.New("认证期间连接发生变化")}
  item.sign=string(sign);item.epoch=epoch
  return item.sign,nil
@@ -84,12 +88,13 @@ func(r *RPC)Send(server,event string,data []byte) *pb.SendMessageResponse{
 // SendContext 提供调用方取消和超时控制；不会重发执行状态未知的业务请求。
 func(r *RPC)SendContext(ctx context.Context,server,event string,data []byte)(*pb.SendMessageResponse,error){
  if server==""||event==""||event==EventHandshake{return nil,errors.New("无效目标服务器或事件")}
+ if len(data)==0{return nil,errors.New("消息体不能为空")}
  if len(data)>r.cfg.MaxDataBytes{return nil,errors.New("消息体过大")}
  ctx,cancel:=context.WithTimeout(ctx,r.cfg.SendTimeout);defer cancel()
  item,err:=r.getClient(ctx,server);if err!=nil{return nil,err}
  // 只有认证阶段（尚未发送业务）失败时可以丢弃连接供下次重新发现。
  for attempt:=0;attempt<2;attempt++{
-  sign,e:=r.authenticate(ctx,item);if e!=nil{r.dropClient(server,item);return nil,e}
+  sign,e:=r.authenticate(ctx,server,item);if e!=nil{r.dropClient(server,item);return nil,e}
   resp,e:=item.client.SendMessage(ctx,&pb.SendMessageRequest{Server:r.cfg.Name,Timestamp:time.Now().UnixMilli(),Event:event,Data:data,Sign:sign})
   if e!=nil{if status.Code(e)==codes.Unavailable{r.dropClient(server,item)};return nil,e}
   if resp.Code!=CodeUnauthorized{return resp,nil}
@@ -112,7 +117,7 @@ func(r *RPC)GetServers()([]ServerInfo,error){
  out:=make([]ServerInfo,0,len(entries));for n,a:=range entries{out=append(out,ServerInfo{ServerName:n,Address:a})};sort.Slice(out,func(i,j int)bool{return out[i].ServerName<out[j].ServerName});return out,nil
 }
 func(r *RPC)Ping(server string)(Pong,error){
- out:=r.Send(server,EventPing,nil);if out.Code!=CodeSuccess{return Pong{},errors.New(out.Msg)}
+ out:=r.Send(server,EventPing,[]byte("ping"));if out.Code!=CodeSuccess{return Pong{},errors.New(out.Msg)}
  var p Pong;err:=json.Unmarshal(out.Data,&p);return p,err
 }
 func(r *RPC)PingAll()([]PingResult,error){

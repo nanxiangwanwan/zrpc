@@ -25,16 +25,14 @@ const (
  EventPing = "_zrpc.ping"
 )
 
-// Config 定义单个 RPC 实例的配置。AESKey 必须为 16、24 或 32 字节。
+// Config 定义单个 RPC 实例的配置。AESKey 可为空；非空时必须为 16、24 或 32 字节。
 type Config struct {
  Name string
  Addr string
  PortRange string
  AdvertiseAddr string
  Redis *RedisConfig
- AESKey []byte
- AuthData []byte
- AuthSign string
+ AESKey []byte // 可选，仅加密连接匹配消息及其响应
  SendTimeout time.Duration
  MaxDataBytes int
  RegistryKey string
@@ -45,6 +43,8 @@ type RedisConfig struct { Addr string; Password string; DB int }
 type MessageHandler func(context.Context,*pb.SendMessageRequest)(*pb.SendMessageResponse,error)
 // AuthHandler 首次匹配的外部认证函数。默认返回 true；可自行实现 RSA。
 type AuthHandler func(context.Context,*pb.SendMessageRequest) bool
+// ConnectAuthHandler 为目标服务器动态生成非空匹配数据，仅认证时调用。
+type ConnectAuthHandler func(server string) []byte
 
 type options struct {
  redis redis.UniversalClient
@@ -66,12 +66,11 @@ func normalize(c Config)(Config,error){
  c.Name=strings.TrimSpace(c.Name); c.Addr=strings.TrimSpace(c.Addr);c.PortRange=strings.TrimSpace(c.PortRange);c.AdvertiseAddr=strings.TrimSpace(c.AdvertiseAddr)
  if c.Name==""{return c,errors.New("服务器名称不能为空")}
  if c.Addr==""&&c.PortRange==""{return c,errors.New("必须配置 Addr 或 PortRange")}
- if len(c.AESKey)!=16&&len(c.AESKey)!=24&&len(c.AESKey)!=32{return c,errors.New("AESKey 必须为 16、24 或 32 字节")}
- c.AESKey=append([]byte(nil),c.AESKey...);c.AuthData=append([]byte(nil),c.AuthData...)
+ if len(c.AESKey)!=0&&len(c.AESKey)!=16&&len(c.AESKey)!=24&&len(c.AESKey)!=32{return c,errors.New("AESKey 必须为空或为 16、24、32 字节")}
+ c.AESKey=append([]byte(nil),c.AESKey...)
  if c.SendTimeout<=0{c.SendTimeout=10*time.Second}
  if c.MaxDataBytes<=0{c.MaxDataBytes=1024*1024}
  if c.MaxDataBytes>64*1024*1024{return c,fmt.Errorf("MaxDataBytes 不能超过 64MB")}
- if len(c.AuthData)>c.MaxDataBytes{return c,errors.New("认证数据过大")}
  if c.RegistryKey==""{c.RegistryKey="zrpc:servers"}
  if c.Redis!=nil{r:=*c.Redis;c.Redis=&r}
  return c,nil

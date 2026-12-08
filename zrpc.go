@@ -43,6 +43,7 @@ type RPC struct {
  handlerMu sync.RWMutex
  handlers map[string]MessageHandler
  auth AuthHandler
+ connectAuth ConnectAuthHandler
  authMu sync.Mutex
  sessions map[string]*connState
  replays map[string]int64
@@ -60,7 +61,7 @@ func New(c Config,opts ...Option)(*RPC,error){
  a,err:=newAEAD(c.AESKey);if err!=nil{return nil,err}
  n:=0;if o.registry!=nil{n++};if o.redis!=nil{n++};if c.Redis!=nil{n++}
  if n!=1{return nil,errors.New("必须且只能配置一种 Registry、Redis 实例或 Redis 配置")}
- r:=&RPC{cfg:c,opts:o,aead:a,logger:o.logger,handlers:make(map[string]MessageHandler),sessions:make(map[string]*connState),replays:make(map[string]int64),clients:make(map[string]*clientItem),done:make(chan struct{}),auth:func(context.Context,*pb.SendMessageRequest)bool{return true}}
+ r:=&RPC{cfg:c,opts:o,aead:a,logger:o.logger,handlers:make(map[string]MessageHandler),sessions:make(map[string]*connState),replays:make(map[string]int64),clients:make(map[string]*clientItem),done:make(chan struct{}),auth:func(context.Context,*pb.SendMessageRequest)bool{return true},connectAuth:defaultConnectAuthHandler}
  switch {case o.registry!=nil:r.registry=o.registry
  case o.redis!=nil:r.registry=NewRedisRegistry(o.redis,c.RegistryKey)
  default:if c.Redis.Addr==""{return nil,errors.New("Redis.Addr 不能为空")};r.owned=redis.NewClient(&redis.Options{Addr:c.Redis.Addr,Password:c.Redis.Password,DB:c.Redis.DB});r.registry=NewRedisRegistry(r.owned,c.RegistryKey)}
@@ -130,9 +131,13 @@ func(r *RPC)Off(event string){r.handlerMu.Lock();delete(r.handlers,event);r.hand
 // OnAuth 注册外部身份认证函数；nil 恢复默认允许。
 func(r *RPC)OnAuth(h AuthHandler){if h==nil{h=func(context.Context,*pb.SendMessageRequest)bool{return true}};r.handlerMu.Lock();r.auth=h;r.handlerMu.Unlock()}
 
+// OnConnectAuth 注册客户端匹配消息生成函数；nil 恢复默认非空消息。
+func(r *RPC)OnConnectAuth(h ConnectAuthHandler){if h==nil{h=defaultConnectAuthHandler};r.handlerMu.Lock();r.connectAuth=h;r.handlerMu.Unlock()}
+
 func(r *RPC)SendMessage(ctx context.Context,req *pb.SendMessageRequest)(resp *pb.SendMessageResponse,err error){
  defer func(){if v:=recover();v!=nil{r.logger.Error("RPC 处理异常","event",req.GetEvent());resp=&pb.SendMessageResponse{Code:CodeFailed,Msg:"处理异常"};err=nil}}()
  if req==nil{return failure(CodeFailed,"请求为空"),nil}
+ if len(req.Data)==0{return failure(CodeFailed,"消息体不能为空"),nil}
  if req.Event==EventHandshake{return r.handshake(ctx,req),nil}
  c,_:=ctx.Value(connKey{}).(*connState)
  if c==nil{return failure(CodeUnauthorized,"连接未认证"),nil}
@@ -154,21 +159,25 @@ func(r *RPC)SendMessage(ctx context.Context,req *pb.SendMessageRequest)(resp *pb
 }
 func(r *RPC)handshake(ctx context.Context,req *pb.SendMessageRequest)*pb.SendMessageResponse{
  c,_:=ctx.Value(connKey{}).(*connState)
- if c==nil||req.Server==""||!validTime(req.Timestamp)||len(req.Data)>r.cfg.MaxDataBytes+r.aead.NonceSize()+r.aead.Overhead(){return failure(CodeUnauthorized,"无效匹配消息")}
- plaintext,err:=open(r.aead,req.Data,aad(req,"request"));if err!=nil{return failure(CodeUnauthorized,"匹配解密失败")}
- // 认证密文的随机 nonce 在时间窗口内不得重复使用。
- nonce:=string(req.Data[:r.aead.NonceSize()])
+ if c==nil||req.Server==""||!validTime(req.Timestamp)||len(req.Data)>r.cfg.MaxDataBytes+handshakeOverhead(r.aead){return failure(CodeUnauthorized,"无效匹配消息")}
+ plaintext,err:=unpackHandshake(r.aead,req.Data,aad(req,"request"));if err!=nil{return failure(CodeUnauthorized,"匹配解码失败: "+err.Error())}
+ if len(plaintext)==0||len(plaintext)>r.cfg.MaxDataBytes{return failure(CodeFailed,"匹配消息体为空或过大")}
+ // 加密模式保留原有 nonce 防重放；明文模式不提供加密防重放保证。
  r.authMu.Lock()
- now:=time.Now().UnixMilli()
- for n,expires:=range r.replays{if expires<now{delete(r.replays,n)}}
- if c.closed||r.replays[nonce]!=0||len(r.replays)>=100000{r.authMu.Unlock();return failure(CodeUnauthorized,"匹配已使用或连接已关闭")}
- r.replays[nonce]=req.Timestamp+60000
+ if c.closed{r.authMu.Unlock();return failure(CodeUnauthorized,"连接已关闭")}
+ if r.aead!=nil{
+  nonce:=string(req.Data[1:1+r.aead.NonceSize()])
+  now:=time.Now().UnixMilli()
+  for n,expires:=range r.replays{if expires<now{delete(r.replays,n)}}
+  if r.replays[nonce]!=0||len(r.replays)>=100000{r.authMu.Unlock();return failure(CodeUnauthorized,"匹配已使用或缓存已满")}
+  r.replays[nonce]=req.Timestamp+60000
+ }
  r.authMu.Unlock()
  r.handlerMu.RLock();auth:=r.auth;r.handlerMu.RUnlock()
  authReq:=&pb.SendMessageRequest{Server:req.Server,Timestamp:req.Timestamp,Event:req.Event,Data:plaintext,Sign:req.Sign}
  if !auth(ctx,authReq){return failure(CodeUnauthorized,"外部认证失败")}
  sign,err:=randomSign();if err!=nil{return failure(CodeFailed,"生成 sign 失败")}
- data,err:=seal(r.aead,[]byte(sign),aad(req,"response"));if err!=nil{return failure(CodeFailed,"加密响应失败")}
+ data,err:=packHandshake(r.aead,[]byte(sign),aad(req,"response"));if err!=nil{return failure(CodeFailed,"加密响应失败")}
  r.authMu.Lock();defer r.authMu.Unlock()
  if c.closed||ctx.Err()!=nil{return failure(CodeUnauthorized,"连接已关闭")}
  if old:=c.session.Load();old!=nil&&r.sessions[old.name]==c{delete(r.sessions,old.name)}

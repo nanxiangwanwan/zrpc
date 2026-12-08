@@ -15,9 +15,12 @@ rpc, err := zrpc.New(zrpc.Config{
     Name: "game",
     Addr: "0.0.0.0:1122",
     Redis: &zrpc.RedisConfig{Addr: "127.0.0.1:6379", DB: 0},
-    AESKey: []byte("0123456789abcdef"), // 仅示例，生产环境从安全配置读取
+    // AESKey: []byte("0123456789abcdef"), // 可选，生产环境从安全配置读取
 })
 if err != nil { panic(err) }
+rpc.OnConnectAuth(func(server string) []byte {
+    return []byte("connect") // 每次匹配动态生成；不注册时默认 connect
+})
 rpc.OnAuth(func(ctx context.Context, req *pb.SendMessageRequest) bool {
     // 外部自行验证 RSA、白名单等；不注册时默认 true。
     return true
@@ -52,16 +55,16 @@ if result.Code == zrpc.CodeSuccess {
 }
 ```
 
-SendContext 支持取消；Send 默认超时 10 秒。data 可为字符串、JSON、Protobuf 或其他二进制。
+SendContext 支持取消；Send 默认超时 10 秒。data 可为字符串、JSON、Protobuf 或其他二进制，但所有请求必须非空，包括匹配及 Ping。响应 data 允许为空。Ping 自动发送非空内容。
 GetServers、Ping、PingAll、Disconnect 提供服务检测及主动断线。
 系统事件 _zrpc.handshake、_zrpc.ping 不可覆盖。
 CodeUnauthorized=2 保留给认证层，业务不能返回此错误码。
 
 ## 认证规则
 
-1. 新连接先通过 _zrpc.handshake 认证，AES-GCM 加密 AuthData，认证请求的 sign 字段可放 AuthSign（外部证明）。
-2. 通过解密、时间窗口、防重放校验后调用 OnAuth；默认 true，不内置 RSA。
-3. 服务端生成 32 字节随机 sign，加密返回；客户端自动保存。
+1. 新连接调用 OnConnectAuth(server) 生成非空匹配数据，默认 []byte("connect")；外部证明封装在 data 中。
+2. AESKey 可为空（明文），非空时为 16、24、32 字节，使用 AES-GCM。双方模式及密钥必须一致，不降级；匹配帧首字节标记模式，不改变 Protobuf 字段。加密模式校验 nonce 防重放，明文模式不提供此保证。
+3. 服务端解码并检查非空数据、时间窗口后调用 OnAuth（默认 true，不内置 RSA），生成 32 字节随机 sign，按相同模式返回；客户端自动保存。
 4. 后续业务消息只做当前连接的 sign 与 server 比较，不查询 Redis、不重复 AES/RSA。
 5. 同名服务器新认证使旧令牌失效；ConnEnd 释放连接级会话。断网依靠 gRPC Keepalive 检测。
 6. 仅在认证层明确拒绝、业务尚未执行时可重新匹配并重发一次。未知执行结果绝不自动重发。
