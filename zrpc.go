@@ -2,6 +2,7 @@ package zrpc
 
 import (
  "context"
+ "crypto/tls"
  "errors"
  "fmt"
  "log/slog"
@@ -36,6 +37,7 @@ type RPC struct {
  addr string
  advertised string
  registered ServerInfo
+ localCertificate *tls.Certificate // 仅在 lifeMu 保护下发布和读取，证书内容不可变
  done chan struct{}
 
  handlerMu sync.RWMutex
@@ -79,11 +81,13 @@ func(r *RPC)Start()error{
  grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime:20*time.Second,PermitWithoutStream:true}),
  }
  fingerprint:=""
+ var localCertificate *tls.Certificate
  if r.cfg.TLSDir!=""{
   tlsConfig,fp,e:=loadOrCreateTLS(r.cfg.TLSDir,r.cfg.Name)
   if e!=nil{l.Close();return fmt.Errorf("TLS 初始化失败: %w",e)}
   fingerprint=fp
-  opts=append(opts,grpc.Creds(credentials.NewTLS(tlsConfig)))
+  localCertificate=&tlsConfig.Certificates[0]
+  opts=append(opts,grpc.Creds(credentials.NewTLS(r.mutualServerTLS(tlsConfig))))
  }
  s:=grpc.NewServer(opts...);h:=health.NewServer()
  pb.RegisterMessageServiceServer(s,r);healthpb.RegisterHealthServer(s,h)
@@ -93,6 +97,7 @@ func(r *RPC)Start()error{
  if reg,ok:=r.registry.(InfoRegistry);ok{err=reg.RegisterInfo(ctx,info)}else{err=r.registry.Register(ctx,info.Name,info.Addr)}
  if err!=nil{l.Close();s.Stop();return fmt.Errorf("注册服务器失败: %w",err)}
  r.registered=info
+ r.localCertificate=localCertificate
  r.listener=l;r.server=s;r.health=h;r.addr=l.Addr().String();r.advertised=addr;r.started=true
  go func(){
   defer close(r.done)
@@ -168,6 +173,7 @@ func(r *RPC)handshake(ctx context.Context,req *pb.SendMessageRequest)*pb.SendMes
  c,_:=ctx.Value(connKey{}).(*connState)
  if c==nil||req.Server==""||!validTime(req.Timestamp)||req.Sign!=""{return failure(CodeUnauthorized,"无效匹配消息")}
  if len(req.Data)==0||len(req.Data)>r.cfg.MaxDataBytes{return failure(CodeFailed,"匹配消息体为空或过大")}
+ if r.cfg.TLSDir!=""&&!verifyTLSCaller(ctx,req.Server){return failure(CodeUnauthorized,"客户端证书身份与服务器名称不一致")}
  r.handlerMu.RLock();auth:=r.auth;r.handlerMu.RUnlock()
  if !auth(ctx,req){return failure(CodeUnauthorized,"外部认证失败")}
  sign,err:=randomSign();if err!=nil{return failure(CodeFailed,"生成 sign 失败")}

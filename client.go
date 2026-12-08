@@ -34,7 +34,9 @@ func(r *RPC)getClient(ctx context.Context,name string)(*clientItem,error){
  if item:=r.clients[name];item!=nil{r.clientMu.Unlock();return item,nil}
  r.clientMu.Unlock()
  info,err:=r.lookupServer(ctx,name);if err!=nil{return nil,err}
- creds,err:=peerCredentials(info.Fingerprint,r.cfg.RequireTLS);if err!=nil{return nil,err}
+ r.lifeMu.Lock();local:=r.localCertificate;closed:=r.closed;r.lifeMu.Unlock()
+ if closed{return nil,errors.New("RPC 已关闭")}
+ creds,err:=peerCredentials(name,info.Fingerprint,r.cfg.RequireTLS,local);if err!=nil{return nil,err}
  addr:=info.Addr
  r.clientMu.Lock();defer r.clientMu.Unlock()
  if r.clientsClosed{return nil,errors.New("RPC 已关闭")}

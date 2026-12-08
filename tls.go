@@ -2,6 +2,7 @@ package zrpc
 
 import (
  "bytes"
+ "context"
  "crypto/ecdsa"
  "crypto/elliptic"
  "crypto/rand"
@@ -21,6 +22,7 @@ import (
 
  "google.golang.org/grpc/credentials"
  "google.golang.org/grpc/credentials/insecure"
+ "google.golang.org/grpc/peer"
 )
 
 const certLifetime = 365 * 24 * time.Hour
@@ -56,12 +58,12 @@ func loadOrCreateTLS(dir,name string)(*tls.Config,string,error){
   if leaf.Subject.CommonName!=name{return nil,"",errors.New("证书目录属于其他服务器，请使用独立 TLSDir")}
   if err:=leaf.CheckSignature(leaf.SignatureAlgorithm,leaf.RawTBSCertificate,leaf.Signature);err!=nil{return nil,"",err}
   if now.Before(leaf.NotBefore){return nil,"",errors.New("证书尚未生效，请检查系统时间")}
-  renew=!now.Add(certRenewBefore).Before(leaf.NotAfter)
+  renew=!now.Add(certRenewBefore).Before(leaf.NotAfter)||!hasCertUsage(leaf,x509.ExtKeyUsageClientAuth)||!hasCertUsage(leaf,x509.ExtKeyUsageServerAuth)
  }
  if renew{
   serial,err:=rand.Int(rand.Reader,new(big.Int).Lsh(big.NewInt(1),128));if err!=nil{return nil,"",err}
   if serial.Sign()==0{serial.SetInt64(1)}
-  tmpl:=&x509.Certificate{SerialNumber:serial,Subject:pkix.Name{CommonName:name},NotBefore:now.Add(-5*time.Minute),NotAfter:now.Add(certLifetime),KeyUsage:x509.KeyUsageDigitalSignature,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},BasicConstraintsValid:true}
+  tmpl:=&x509.Certificate{SerialNumber:serial,Subject:pkix.Name{CommonName:name},NotBefore:now.Add(-5*time.Minute),NotAfter:now.Add(certLifetime),KeyUsage:x509.KeyUsageDigitalSignature,ExtKeyUsage:[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth,x509.ExtKeyUsageClientAuth},BasicConstraintsValid:true}
   der,err:=x509.CreateCertificate(rand.Reader,tmpl,tmpl,&key.PublicKey,key);if err!=nil{return nil,"",err}
   certPEM=pem.EncodeToMemory(&pem.Block{Type:"CERTIFICATE",Bytes:der})
   if err:=writeCertificate(certPath,certPEM);err!=nil{return nil,"",err}
@@ -92,24 +94,68 @@ func writeCertificate(path string,data []byte)error{
  return os.Rename(file.Name(),path)
 }
 
-// peerCredentials 使用可信注册中心提供的完整证书 SHA-256 指纹验证服务端。
-// 这是证书 pinning，不是跳过验证；TLS 握手仍校验证书私钥所有权。
-func peerCredentials(fingerprint string,requireTLS bool)(credentials.TransportCredentials,error){
+func hasCertUsage(cert *x509.Certificate,usage x509.ExtKeyUsage)bool{
+ for _,u:=range cert.ExtKeyUsage{if u==usage{return true}}
+ return false
+}
+
+func decodeFingerprint(fingerprint string)([]byte,error){
+ expected,err:=hex.DecodeString(fingerprint)
+ if err!=nil||len(expected)!=sha256.Size{return nil,errors.New("服务器证书指纹格式无效")}
+ return expected,nil
+}
+
+// verifyPinnedCertificate 对照可信注册记录验证证书身份、指纹、有效期及用途。
+// TLS 握手另外验证对端持有对应私钥。
+func verifyPinnedCertificate(cert *x509.Certificate,name string,expected []byte,usage x509.ExtKeyUsage)error{
+ if cert.Subject.CommonName!=name||name==""{return errors.New("证书服务器名称不匹配")}
+ actual:=sha256.Sum256(cert.Raw)
+ if subtle.ConstantTimeCompare(actual[:],expected)!=1{return errors.New("服务器证书指纹不匹配")}
+ now:=time.Now()
+ if now.Before(cert.NotBefore)||!now.Before(cert.NotAfter){return errors.New("服务器证书不在有效期内")}
+ if !hasCertUsage(cert,usage){return errors.New("服务器证书用途不匹配")}
+ return nil
+}
+
+// mutualServerTLS 要求客户端出示证书，并在 TLS 握手阶段查询注册中心验证身份。
+// RequireAnyClientCert 配合 VerifyConnection 进行自定义信任校验，不使用公共 CA。
+// 禁用会话恢复，确保每次新的传输连接均进行完整双向认证。
+func(r *RPC)mutualServerTLS(config *tls.Config)*tls.Config{
+ config.ClientAuth=tls.RequireAnyClientCert
+ config.SessionTicketsDisabled=true
+ config.VerifyConnection=func(state tls.ConnectionState)error{
+  if len(state.PeerCertificates)==0{return errors.New("客户端未提供证书")}
+  cert:=state.PeerCertificates[0]
+  name:=cert.Subject.CommonName
+  if name==""{return errors.New("客户端证书缺少服务器名称")}
+  ctx,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout);defer cancel()
+  info,err:=r.lookupServer(ctx,name);if err!=nil{return fmt.Errorf("客户端注册信息验证失败: %w",err)}
+  expected,err:=decodeFingerprint(info.Fingerprint);if err!=nil{return err}
+  return verifyPinnedCertificate(cert,name,expected,x509.ExtKeyUsageClientAuth)
+ }
+ return config
+}
+
+// peerCredentials 按目标注册信息建立明文或双向 TLS 连接。
+// TLS 目标要求本机提供证书；不允许退回单向 TLS 或明文。
+func peerCredentials(name,fingerprint string,requireTLS bool,local *tls.Certificate)(credentials.TransportCredentials,error){
  if fingerprint==""{
   if requireTLS{return nil,errors.New("目标服务器未启用 TLS")}
   return insecure.NewCredentials(),nil
  }
- expected,err:=hex.DecodeString(fingerprint)
- if err!=nil||len(expected)!=sha256.Size{return nil,errors.New("服务器证书指纹格式无效")}
- config:=&tls.Config{MinVersion:tls.VersionTLS13,InsecureSkipVerify:true,VerifyConnection:func(state tls.ConnectionState)error{
+ expected,err:=decodeFingerprint(fingerprint);if err!=nil{return nil,err}
+ if local==nil{return nil,errors.New("目标要求双向 TLS，请配置 TLSDir 并启动本机 RPC")}
+ config:=&tls.Config{MinVersion:tls.VersionTLS13,Certificates:[]tls.Certificate{*local},InsecureSkipVerify:true,VerifyConnection:func(state tls.ConnectionState)error{
   if len(state.PeerCertificates)==0{return errors.New("目标服务器未提供证书")}
-  leaf:=state.PeerCertificates[0]
-  actual:=sha256.Sum256(leaf.Raw)
-  if subtle.ConstantTimeCompare(actual[:],expected)!=1{return errors.New("服务器证书指纹不匹配")}
-  now:=time.Now()
-  if now.Before(leaf.NotBefore)||!now.Before(leaf.NotAfter){return errors.New("服务器证书不在有效期内")}
-  for _,usage:=range leaf.ExtKeyUsage{if usage==x509.ExtKeyUsageServerAuth{return nil}}
-  return errors.New("服务器证书不支持 TLS 服务端认证")
+  return verifyPinnedCertificate(state.PeerCertificates[0],name,expected,x509.ExtKeyUsageServerAuth)
  }}
  return credentials.NewTLS(config),nil
+}
+
+// verifyTLSCaller 将通过双向 TLS 验证的证书名称绑定到内部 RPC 匹配请求。
+// 后续消息仍使用连接级 session 校验，不重复访问注册中心。
+func verifyTLSCaller(ctx context.Context,name string)bool{
+ p,ok:=peer.FromContext(ctx);if !ok{return false}
+ info,ok:=p.AuthInfo.(credentials.TLSInfo)
+ return ok&&len(info.State.PeerCertificates)>0&&info.State.PeerCertificates[0].Subject.CommonName==name
 }

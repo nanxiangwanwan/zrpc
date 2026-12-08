@@ -24,7 +24,7 @@ const (
  EventPing = "_zrpc.ping"
 )
 
-// Config 定义单个 RPC 实例的配置。TLSDir 为空时本机监听明文 gRPC。
+// Config 定义单个 RPC 实例的配置。TLSDir 非空启用双向 TLS，空时本机监听明文 gRPC。
 type Config struct {
  Name string
  Group string // 可选服务器组
@@ -32,7 +32,7 @@ type Config struct {
  PortRange string
  AdvertiseAddr string
  Redis *RedisConfig
- TLSDir string // 可选，独立的本机证书目录，启动时自动生成或加载
+ TLSDir string // 可选，独立的本机双向 TLS 证书目录，启动时自动生成或加载
  RequireTLS bool // 可选，禁止出站连接无证书指纹的服务器
  SendTimeout time.Duration
  MaxDataBytes int
@@ -42,7 +42,7 @@ type Config struct {
 type RedisConfig struct { Addr string; Password string; DB int }
 // MessageHandler 业务事件处理器，data 保持原始二进制。
 type MessageHandler func(context.Context,*pb.SendMessageRequest)(*pb.SendMessageResponse,error)
-// AuthHandler 首次匹配的外部认证函数。默认返回 true；可自行实现 RSA。
+// AuthHandler 可选附加认证。双向 TLS 已验证客户端身份；明文模式默认不验证身份。
 type AuthHandler func(context.Context,*pb.SendMessageRequest) bool
 // ConnectAuthHandler 为目标服务器动态生成非空匹配数据，仅认证时调用。
 type ConnectAuthHandler func(server string) []byte

@@ -16,17 +16,11 @@ rpc, err := zrpc.New(zrpc.Config{
     Group: "game", // 可选
     Addr: "0.0.0.0:1122",
     Redis: &zrpc.RedisConfig{Addr: "127.0.0.1:6379", DB: 0},
-    // TLSDir: "./cert/game", // 可选，自动生成及加载证书
-    // RequireTLS: true, // 可选，禁止连接未启用 TLS 的目标
+    TLSDir: "./cert/game", // 可选，自动生成证书并启用双向 TLS
+    RequireTLS: true, // 推荐：禁止连接未启用 TLS 的目标
 })
 if err != nil { panic(err) }
-rpc.OnConnectAuth(func(server string) []byte {
-    return []byte("connect") // 每次匹配动态生成；不注册时默认 connect
-})
-rpc.OnAuth(func(ctx context.Context, req *pb.SendMessageRequest) bool {
-    // 外部自行验证 RSA、白名单等；不注册时默认 true。
-    return true
-})
+// 双向 TLS 自动认证；无需注册 OnConnectAuth、OnAuth。
 if err := rpc.On("hello", func(ctx context.Context, req *pb.SendMessageRequest) (*pb.SendMessageResponse, error) {
     return &pb.SendMessageResponse{Code: zrpc.CodeSuccess, Data: req.Data}, nil
 }); err != nil { panic(err) }
@@ -84,21 +78,21 @@ Group 默认空字符串；不存在的组返回空列表。Ping 每次创建独
 
 1. 新连接调用 OnConnectAuth(server) 生成非空匹配数据，默认 []byte("connect")；外部证明封装在 data 中。
 2. 认证 data 原样发送，不再使用内部 AES；目标启用 TLS 时，认证和全部业务消息由 gRPC TLS 保护。
-3. 服务端检查非空数据、时间窗口后调用 OnAuth（默认 true，不内置 RSA），生成 32 字节随机 sign 并返回；客户端自动保存。
+3. 服务端检查非空数据、时间窗口；双向 TLS 模式下额外检查 RPC Server 名称与已经验证的客户端证书名称一致。可选 OnAuth 执行附加认证，默认 true。生成 32 字节随机 sign 并返回；客户端自动保存。
 4. 后续业务消息只做当前连接的 sign 与 server 比较，不查询 Redis、不重复 AES/RSA。
 5. 同名服务器新认证使旧令牌失效；ConnEnd 释放连接级会话。断网依靠 gRPC Keepalive 检测。
 6. 仅在认证层明确拒绝、业务尚未执行时可重新匹配并重发一次。未知执行结果绝不自动重发。
-7. 公网必须启用 TLS 并配置外部身份验证；默认 true 不构成独立身份验证。非 TLS 传输会暴露数据及令牌。认证数据的应用层防重放由业务认证实现负责。
+7. 公网应配置 TLSDir 和 RequireTLS=true，并保护注册中心。双向 TLS 下无需额外认证回调；若有业务授权要求可注册 OnAuth。明文模式默认 true 不验证身份，非 TLS 传输会暴露数据及令牌。
 
 ## 自动 TLS
 
-配置 TLSDir（每个服务实例独立目录）即可在 Start 时自动生成 ECDSA P-256 私钥和自签名证书，分别保存在 server.key、server.crt。证书有效期一年，启动时距离到期不足 30 天会使用原私钥自动续签。运行期间不热更新证书。证书丢失但私钥存在时可重新签发；私钥缺失但证书存在、证书损坏或身份不匹配时启动失败，不自动覆盖。
+配置 TLSDir（每个服务实例独立目录）即可在 Start 时自动生成 ECDSA P-256 私钥和自签名证书，分别保存在 server.key、server.crt。证书有效期一年，启动时距离到期不足 30 天，或旧证书缺少客户端/服务端用途时，会使用原私钥自动续签。运行期间不热更新证书。证书丢失但私钥存在时可重新签发；私钥缺失但证书存在、证书损坏或身份不匹配时启动失败，不自动覆盖。
 
-Redis 只记录公开的 SHA-256 完整证书指纹（64 位十六进制字符串），不会记录私钥。客户端首次连接时根据目标记录决定使用 TLS 1.3 或明文，并严格核对收到的证书指纹、有效期、用途。TLS 失败不降级。RequireTLS=true 禁止出站连接明文目标；TLSDir 仅决定本机入站监听方式。不需要 CA 或人工生成命令。
+Redis 只记录公开的 SHA-256 完整证书指纹（64 位十六进制字符串），不会记录私钥。客户端首次连接时根据目标记录决定使用 TLS 1.3 或明文。双向 TLS 中，客户端查询目标注册信息，服务端按客户端证书名称查询注册信息；双方验证证书名称、指纹、有效期及用途，并由 TLS 验证私钥所有权。匹配时检查 Server 与证书名称一致。正常业务通信不查询注册中心。TLS 失败不降级。RequireTLS=true 禁止出站连接明文目标；TLSDir 非空才有本机证书，连接 TLS 目标必须先启动本机 RPC。没有 TLSDir 的节点只能连接明文目标。无需 CA 或人工生成命令。
 
-Redis/InfoRegistry 是信任来源，必须限制写权限、保护访问链路和凭据；如果注册中心被篡改，指纹验证不再可靠。证书只认证服务端，客户端身份由 OnAuth 验证（不是 mTLS）。旧版 Registry 不支持 TLS 元数据。
+Redis/InfoRegistry 是信任来源，必须限制写权限、保护访问链路和凭据；如果注册中心被篡改，指纹验证不再可靠。内置 Redis 注册中心允许同名覆盖，不能作为对不可信注册者的隔离边界。OnAuth 和 OnConnectAuth 是可选扩展；双向 TLS 默认已完成服务器身份认证，但业务级权限仍由业务方控制。旧版 Registry 不支持 TLS 元数据。已建立的连接不会因注册记录变化立即撤销；断线重新连接时再验证。
 
-AESKey 与 WithTLS 已移除，由 TLSDir/RequireTLS 替代。匹配协议内部编码不兼容旧版，升级时请同步升级通信两端。证书轮换或服务器重启后，旧客户端连接失效时重新获取注册信息。
+AESKey 与 WithTLS 已移除，由 TLSDir/RequireTLS 替代。匹配协议内部编码不兼容旧版，升级时请同步升级通信两端（旧单向 TLS 节点不兼容双向 TLS）。证书轮换或服务器重启后，旧客户端连接失效时重新获取注册信息。
 
 ## 第一版限制
 
