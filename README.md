@@ -13,6 +13,7 @@ go get github.com/nanxiangwanwan/zrpc
 ```go
 rpc, err := zrpc.New(zrpc.Config{
     Name: "game",
+    Group: "game", // 可选
     Addr: "0.0.0.0:1122",
     Redis: &zrpc.RedisConfig{Addr: "127.0.0.1:6379", DB: 0},
     // AESKey: []byte("0123456789abcdef"), // 可选，生产环境从安全配置读取
@@ -44,7 +45,7 @@ defer rpc.Close()
 Addr 优先；端口 0 自动分配。Addr 为空时，PortRange（例如 10000-10100）选择局域网 IPv4 和可用端口。
 0.0.0.0 或 :: 监听时自动注册局域网 IPv4。
 AdvertiseAddr 可覆盖注册地址，端口 0 使用实际监听端口。公网 NAT 端口映射须自行配置。
-Redis 默认 Hash zrpc:servers，名称映射到地址。
+Redis 默认 Hash zrpc:servers，字段为服务器名称，值为 JSON（name、group、addr、startTime，时间为 Unix 毫秒）。新版可以读取旧纯地址记录（组为空、启动时间为 0）；旧版无法读取新版 JSON，请协调升级。旧自定义 Registry 仍可用于不分组服务，但不提供组及启动时间；完整信息请实现 InfoRegistry。
 
 ## 通信
 
@@ -60,6 +61,24 @@ GetServers、Ping、PingAll、Disconnect 提供服务检测及主动断线。
 系统事件 _zrpc.handshake、_zrpc.ping 不可覆盖。
 CodeUnauthorized=2 保留给认证层，业务不能返回此错误码。
 
+## 服务组与 Ping
+
+```go
+servers, err := rpc.GetServers() // []ServerInfo: Name, Group, Addr, StartTime
+names, err := rpc.GetServerNamesByGroup("game") // 名称排序
+info, err := rpc.GetServerInfo("game-1")
+
+rpc.OnPing(func(data map[string]string) {
+    data["player"] = "online=100"
+})
+rpc.OnPing(func(data map[string]string) {
+    data["battle"] = "active=20"
+})
+pong, err := rpc.Ping("game-1") // Time, Memory, Data
+```
+
+Group 默认空字符串；不存在的组返回空列表。Ping 每次创建独立 map，按注册顺序同步执行所有模块回调，重复 key 后写覆盖前写。回调必须快速执行，不得保留 map 或异步修改；不同 Ping 可能并发调用同一回调，模块共享状态自行同步。单个模块 panic 记录日志并继续，可能返回部分模块数据。Memory 为 Go 运行时信息（字节、GC 次数、goroutine 数），不是系统 RSS。Ping 响应结构与旧版不同，需升级调用端。查询返回已注册记录，不保证在线。
+
 ## 认证规则
 
 1. 新连接调用 OnConnectAuth(server) 生成非空匹配数据，默认 []byte("connect")；外部证明封装在 data 中。
@@ -73,7 +92,7 @@ CodeUnauthorized=2 保留给认证层，业务不能返回此错误码。
 
 ## 第一版限制
 
-- Redis Hash 正常退出时比较地址注销，异常宕机可能留下旧地址；暂未实现注册租约和 TTL。
+- Redis Hash 正常退出时比较完整注册记录注销，异常宕机可能留下旧地址；暂未实现注册租约和 TTL。
 - 以服务器名称作为唯一逻辑身份，不支持多个同名实例同时保持认证。
 - 自动重连后由下一次发送触发认证；连接不可用时下次调用重新解析地址。
 - 未实现异步队列、广播、负载均衡、自动业务重试。

@@ -7,7 +7,6 @@ import (
  "fmt"
  "log/slog"
  "net"
- "runtime"
  "sync"
  "time"
  "encoding/json"
@@ -38,12 +37,15 @@ type RPC struct {
  health *health.Server
  addr string
  advertised string
+ registered ServerInfo
  done chan struct{}
 
  handlerMu sync.RWMutex
  handlers map[string]MessageHandler
  auth AuthHandler
  connectAuth ConnectAuthHandler
+ pingMu sync.RWMutex
+ pingHandlers []PingHandler
  authMu sync.Mutex
  sessions map[string]*connState
  replays map[string]int64
@@ -65,6 +67,7 @@ func New(c Config,opts ...Option)(*RPC,error){
  switch {case o.registry!=nil:r.registry=o.registry
  case o.redis!=nil:r.registry=NewRedisRegistry(o.redis,c.RegistryKey)
  default:if c.Redis.Addr==""{return nil,errors.New("Redis.Addr 不能为空")};r.owned=redis.NewClient(&redis.Options{Addr:c.Redis.Addr,Password:c.Redis.Password,DB:c.Redis.DB});r.registry=NewRedisRegistry(r.owned,c.RegistryKey)}
+ if _,ok:=r.registry.(InfoRegistry);!ok&&c.Group!=""{return nil,errors.New("配置 Group 时自定义 Registry 必须实现 InfoRegistry")}
  return r,nil
 }
 
@@ -84,7 +87,10 @@ func(r *RPC)Start()error{
  pb.RegisterMessageServiceServer(s,r);healthpb.RegisterHealthServer(s,h)
  h.SetServingStatus("",healthpb.HealthCheckResponse_SERVING)
  ctx,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout);defer cancel()
- if err=r.registry.Register(ctx,r.cfg.Name,addr);err!=nil{l.Close();s.Stop();return fmt.Errorf("注册服务器失败: %w",err)}
+ info:=ServerInfo{Name:r.cfg.Name,Group:r.cfg.Group,Addr:addr,StartTime:time.Now().UnixMilli()}
+ if reg,ok:=r.registry.(InfoRegistry);ok{err=reg.RegisterInfo(ctx,info)}else{err=r.registry.Register(ctx,info.Name,info.Addr)}
+ if err!=nil{l.Close();s.Stop();return fmt.Errorf("注册服务器失败: %w",err)}
+ r.registered=info
  r.listener=l;r.server=s;r.health=h;r.addr=l.Addr().String();r.advertised=addr;r.started=true
  go func(){
   defer close(r.done)
@@ -102,12 +108,12 @@ func(r *RPC)AdvertiseAddr()string{r.lifeMu.Lock();defer r.lifeMu.Unlock();return
 func(r *RPC)Close()error{
  r.lifeMu.Lock()
  if r.closed{r.lifeMu.Unlock();return nil};r.closed=true
- s,h,l,addr,started:=r.server,r.health,r.listener,r.advertised,r.started
+ s,h,l,info,started:=r.server,r.health,r.listener,r.registered,r.started
  r.lifeMu.Unlock()
  var out error
  if started{
   ctx,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout)
-  out=r.registry.Unregister(ctx,r.cfg.Name,addr);cancel()
+  if reg,ok:=r.registry.(InfoRegistry);ok{out=reg.UnregisterInfo(ctx,info)}else{out=r.registry.Unregister(ctx,info.Name,info.Addr)};cancel()
  }
  r.clientMu.Lock();r.clientsClosed=true;clients:=r.clients;r.clients=make(map[string]*clientItem);r.clientMu.Unlock()
  for _,c:=range clients{_ = c.conn.Close()}
@@ -145,8 +151,7 @@ func(r *RPC)SendMessage(ctx context.Context,req *pb.SendMessageRequest)(resp *pb
  if session==nil||req.Sign==""||session.sign!=req.Sign||session.name!=req.Server{return failure(CodeUnauthorized,"sign 无效"),nil}
  if len(req.Data)>r.cfg.MaxDataBytes{return failure(CodeFailed,"消息体过大"),nil}
  if req.Event==EventPing{
-  var m runtime.MemStats;runtime.ReadMemStats(&m)
-  return ResData(CodeSuccess,"pong",Pong{ServerTime:time.Now().UnixMilli(),Alloc:m.Alloc,Sys:m.Sys,HeapAlloc:m.HeapAlloc,NumGC:m.NumGC,NumGoroutine:runtime.NumGoroutine()}),nil
+  return r.handlePing(ctx),nil
  }
  r.handlerMu.RLock();handler:=r.handlers[req.Event];r.handlerMu.RUnlock()
  if handler==nil{return failure(CodeFailed,"未注册事件: "+req.Event),nil}

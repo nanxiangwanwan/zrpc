@@ -28,6 +28,7 @@ const (
 // Config 定义单个 RPC 实例的配置。AESKey 可为空；非空时必须为 16、24 或 32 字节。
 type Config struct {
  Name string
+ Group string // 可选服务器组
  Addr string
  PortRange string
  AdvertiseAddr string
@@ -63,7 +64,7 @@ func WithTLS(server,client *tls.Config) Option {return func(o *options){if serve
 func WithLogger(l *slog.Logger) Option {return func(o *options){o.logger=l}}
 
 func normalize(c Config)(Config,error){
- c.Name=strings.TrimSpace(c.Name); c.Addr=strings.TrimSpace(c.Addr);c.PortRange=strings.TrimSpace(c.PortRange);c.AdvertiseAddr=strings.TrimSpace(c.AdvertiseAddr)
+ c.Name=strings.TrimSpace(c.Name);c.Group=strings.TrimSpace(c.Group); c.Addr=strings.TrimSpace(c.Addr);c.PortRange=strings.TrimSpace(c.PortRange);c.AdvertiseAddr=strings.TrimSpace(c.AdvertiseAddr)
  if c.Name==""{return c,errors.New("服务器名称不能为空")}
  if c.Addr==""&&c.PortRange==""{return c,errors.New("必须配置 Addr 或 PortRange")}
  if len(c.AESKey)!=0&&len(c.AESKey)!=16&&len(c.AESKey)!=24&&len(c.AESKey)!=32{return c,errors.New("AESKey 必须为空或为 16、24、32 字节")}

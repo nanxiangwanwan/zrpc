@@ -107,22 +107,40 @@ func(r *RPC)SendContext(ctx context.Context,server,event string,data []byte)(*pb
 
 // Disconnect 主动关闭指定服务器的出站连接，下次发送重新认证。
 func(r *RPC)Disconnect(server string){r.clientMu.Lock();item:=r.clients[server];r.clientMu.Unlock();if item!=nil{r.dropClient(server,item)}}
-type ServerInfo struct {ServerName string `json:"serverName"`;Address string `json:"address"`}
-type Pong struct {ServerTime int64 `json:"serverTime"`;Alloc uint64 `json:"alloc"`;Sys uint64 `json:"sys"`;HeapAlloc uint64 `json:"heapAlloc"`;NumGC uint32 `json:"numGC"`;NumGoroutine int `json:"numGoroutine"`}
 type PingResult struct {ServerName string `json:"serverName"`;Address string `json:"address"`;DurationMS int64 `json:"durationMS"`;Pong *Pong `json:"pong,omitempty"`;Error string `json:"error,omitempty"`}
 
+// GetServers 返回全部已注册的服务器信息，按名称排序。
 func(r *RPC)GetServers()([]ServerInfo,error){
  ctx,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout);defer cancel()
- entries,err:=r.registry.List(ctx);if err!=nil{return nil,err}
- out:=make([]ServerInfo,0,len(entries));for n,a:=range entries{out=append(out,ServerInfo{ServerName:n,Address:a})};sort.Slice(out,func(i,j int)bool{return out[i].ServerName<out[j].ServerName});return out,nil
+ var out []ServerInfo
+ if reg,ok:=r.registry.(InfoRegistry);ok{
+  infos,err:=reg.ListInfo(ctx);if err!=nil{return nil,err};out=append(make([]ServerInfo,0,len(infos)),infos...)
+ }else{
+  entries,err:=r.registry.List(ctx);if err!=nil{return nil,err}
+  out=make([]ServerInfo,0,len(entries));for name,addr:=range entries{out=append(out,ServerInfo{Name:name,Addr:addr})}
+ }
+ sort.Slice(out,func(i,j int)bool{return out[i].Name<out[j].Name});return out,nil
+}
+
+// GetServerNamesByGroup 精确匹配组名，空组查询未分组服务器。
+func(r *RPC)GetServerNamesByGroup(group string)([]string,error){
+ infos,err:=r.GetServers();if err!=nil{return nil,err}
+ names:=make([]string,0);for _,info:=range infos{if info.Group==group{names=append(names,info.Name)}};return names,nil
+}
+
+// GetServerInfo 根据名称查询注册信息。
+func(r *RPC)GetServerInfo(name string)(*ServerInfo,error){
+ ctx,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout);defer cancel()
+ if reg,ok:=r.registry.(InfoRegistry);ok{info,err:=reg.GetInfo(ctx,name);if err!=nil{return nil,err};return &info,nil}
+ addr,err:=r.registry.Get(ctx,name);if err!=nil{return nil,err};return &ServerInfo{Name:name,Addr:addr},nil
 }
 func(r *RPC)Ping(server string)(Pong,error){
  out:=r.Send(server,EventPing,[]byte("ping"));if out.Code!=CodeSuccess{return Pong{},errors.New(out.Msg)}
- var p Pong;err:=json.Unmarshal(out.Data,&p);return p,err
+ var p Pong;err:=json.Unmarshal(out.Data,&p);if err==nil&&p.Time==0{return Pong{},errors.New("无效 Ping 响应或对端版本过旧")};return p,err
 }
 func(r *RPC)PingAll()([]PingResult,error){
  servers,err:=r.GetServers();if err!=nil{return nil,err}
  out:=make([]PingResult,len(servers));var wg sync.WaitGroup;sem:=make(chan struct{},16)
- for i,s:=range servers{sem<-struct{}{};wg.Add(1);go func(i int,s ServerInfo){defer wg.Done();defer func(){<-sem}();start:=time.Now();p,e:=r.Ping(s.ServerName);v:=PingResult{ServerName:s.ServerName,Address:s.Address,DurationMS:time.Since(start).Milliseconds()};if e!=nil{v.Error=e.Error()}else{v.Pong=&p};out[i]=v}(i,s)}
+ for i,s:=range servers{sem<-struct{}{};wg.Add(1);go func(i int,s ServerInfo){defer wg.Done();defer func(){<-sem}();start:=time.Now();p,e:=r.Ping(s.Name);v:=PingResult{ServerName:s.Name,Address:s.Addr,DurationMS:time.Since(start).Milliseconds()};if e!=nil{v.Error=e.Error()}else{v.Pong=&p};out[i]=v}(i,s)}
  wg.Wait();return out,nil
 }

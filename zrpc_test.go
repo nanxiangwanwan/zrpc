@@ -37,7 +37,7 @@ func TestHandshakeConcurrentAndDisconnect(t *testing.T){
  b.authMu.Lock();fresh:=b.sessions["a"].session.Load().sign;b.authMu.Unlock();if fresh==old{t.Fatal("sign reused")}
  if generated.Load()!=2{t.Fatalf("generated %d",generated.Load())}
  if count.Load()!=2{t.Fatal("expected reauthentication")}
- if p,e:=a.Ping("b");e!=nil||p.ServerTime==0{t.Fatalf("ping: %v %v",p,e)}
+ if p,e:=a.Ping("b");e!=nil||p.Time==0{t.Fatalf("ping: %v %v",p,e)}
 }
 func TestRejectUnauthenticated(t *testing.T){
  r:=testRPC(t,"server",NewMemoryRegistry());conn,e:=grpc.NewClient(r.Addr(),grpc.WithTransportCredentials(insecure.NewCredentials()));if e!=nil{t.Fatal(e)};defer conn.Close()
@@ -63,7 +63,7 @@ func TestOptionalAESAndNonEmpty(t *testing.T){
   if e!=nil{t.Fatal(e)};if e=r.Start();e!=nil{t.Fatal(e)};t.Cleanup(func(){_ = r.Close()});return r
  }
  a:=makeRPC("plain-a",nil);makeRPC("plain-b",nil);c:=makeRPC("encrypted",[]byte("0123456789abcdef"))
- if p,e:=a.Ping("plain-b");e!=nil||p.ServerTime==0{t.Fatalf("default plaintext ping: %v %v",p,e)}
+ if p,e:=a.Ping("plain-b");e!=nil||p.Time==0{t.Fatalf("default plaintext ping: %v %v",p,e)}
  if _,e:=a.Ping("encrypted");e==nil{t.Fatal("plaintext accepted by encrypted peer")}
  if _,e:=c.Ping("plain-b");e==nil{t.Fatal("encrypted accepted by plaintext peer")}
  if v:=a.Send("plain-b","echo",nil);v.Code!=CodeFailed{t.Fatal("empty data accepted")}
@@ -93,4 +93,43 @@ func TestHandshakeEncoding(t *testing.T){
  }
  b,e:=seal(a,nil,nil);if e!=nil{t.Fatal(e)}
  if _,e:=unpackHandshake(a,append([]byte{handshakeAES},b...),nil);e==nil{t.Fatal("encrypted empty plaintext accepted")}
+}
+
+func TestServerGroupsAndPingModules(t *testing.T){
+ reg:=NewMemoryRegistry()
+ start:=func(name,group string)*RPC{
+  r,e:=New(Config{Name:name,Group:group,Addr:"127.0.0.1:0"},WithRegistry(reg));if e!=nil{t.Fatal(e)}
+  if e=r.Start();e!=nil{t.Fatal(e)}
+  t.Cleanup(func(){_ = r.Close()});return r
+ }
+ before:=time.Now().UnixMilli()
+ a:=start("game-2","game");b:=start("game-1","game");start("login","login")
+ names,e:=a.GetServerNamesByGroup("game");if e!=nil||len(names)!=2||names[0]!="game-1"||names[1]!="game-2"{t.Fatalf("group: %v %v",names,e)}
+ empty,e:=a.GetServerNamesByGroup("missing");if e!=nil||empty==nil||len(empty)!=0{t.Fatalf("empty group: %v %v",empty,e)}
+ infos,e:=a.GetServers();if e!=nil||len(infos)!=3||infos[0].Name!="game-1"{t.Fatalf("list: %v %v",infos,e)}
+ info,e:=a.GetServerInfo("game-1");if e!=nil||info.Group!="game"||info.Addr!=b.AdvertiseAddr()||info.StartTime<before||info.StartTime>time.Now().UnixMilli(){t.Fatalf("info: %v %v",info,e)}
+ if _,e:=a.GetServerInfo("missing");e==nil{t.Fatal("missing server returned")}
+ b.OnPing(func(data map[string]string){data["players"]="100"})
+ b.OnPing(func(data map[string]string){data["battle"]=data["players"]})
+ b.OnPing(func(map[string]string){panic("test")})
+ b.OnPing(func(data map[string]string){data["db"]="ok"})
+ b.OnPing(nil)
+ var wg sync.WaitGroup
+ for i:=0;i<20;i++{wg.Add(1);go func(){defer wg.Done();p,e:=a.Ping("game-1");if e!=nil||p.Time==0||p.Memory.NumGoroutine==0||len(p.Data)!=3||p.Data["battle"]!="100"||p.Data["db"]!="ok"{t.Errorf("ping: %v %v",p,e)}}()}
+ wg.Wait()
+ p,e:=a.Ping("login");if e!=nil||p.Data==nil||len(p.Data)!=0{t.Fatalf("empty ping: %v %v",p,e)}
+ if e=b.Close();e!=nil{t.Fatal(e)}
+ names,e=a.GetServerNamesByGroup("game");if e!=nil||len(names)!=1||names[0]!="game-2"{t.Fatalf("unregister: %v %v",names,e)}
+}
+func TestRegistryInfoCompatibility(t *testing.T){
+ legacy,e:=decodeServerInfo("old","127.0.0.1:1234");if e!=nil||legacy.Name!="old"||legacy.Addr!="127.0.0.1:1234"||legacy.Group!=""||legacy.StartTime!=0{t.Fatalf("legacy: %v %v",legacy,e)}
+ info,e:=decodeServerInfo("new",`{"name":"new","group":"game","addr":"127.0.0.1:1234","startTime":123}`);if e!=nil||info.Group!="game"||info.StartTime!=123{t.Fatalf("json: %v %v",info,e)}
+ if _,e:=decodeServerInfo("bad",`{"name":"other","addr":"x"}`);e==nil{t.Fatal("wrong name accepted")}
+ reg:=NewMemoryRegistry();ctx:=context.Background()
+ old:=ServerInfo{Name:"game",Group:"game",Addr:"127.0.0.1:1234",StartTime:1}
+ fresh:=old;fresh.StartTime=2
+ if e:=reg.RegisterInfo(ctx,old);e!=nil{t.Fatal(e)}
+ if e:=reg.RegisterInfo(ctx,fresh);e!=nil{t.Fatal(e)}
+ if e:=reg.UnregisterInfo(ctx,old);e!=nil{t.Fatal(e)}
+ got,e:=reg.GetInfo(ctx,"game");if e!=nil||got!=fresh{t.Fatalf("new record deleted: %v %v",got,e)}
 }
