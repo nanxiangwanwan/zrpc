@@ -2,7 +2,6 @@ package zrpc
 
 import (
  "context"
- "crypto/cipher"
  "errors"
  "fmt"
  "log/slog"
@@ -26,7 +25,6 @@ type RPC struct {
  opts options
  registry Registry
  owned redis.UniversalClient
- aead cipher.AEAD
  logger *slog.Logger
 
  lifeMu sync.Mutex
@@ -48,7 +46,6 @@ type RPC struct {
  pingHandlers []PingHandler
  authMu sync.Mutex
  sessions map[string]*connState
- replays map[string]int64
 
  clientMu sync.Mutex
  clients map[string]*clientItem
@@ -60,14 +57,13 @@ func New(c Config,opts ...Option)(*RPC,error){
  c,err:=normalize(c);if err!=nil{return nil,err}
  o:=options{logger:slog.Default()};for _,f:=range opts{if f!=nil{f(&o)}}
  if o.logger==nil{o.logger=slog.Default()}
- a,err:=newAEAD(c.AESKey);if err!=nil{return nil,err}
  n:=0;if o.registry!=nil{n++};if o.redis!=nil{n++};if c.Redis!=nil{n++}
  if n!=1{return nil,errors.New("必须且只能配置一种 Registry、Redis 实例或 Redis 配置")}
- r:=&RPC{cfg:c,opts:o,aead:a,logger:o.logger,handlers:make(map[string]MessageHandler),sessions:make(map[string]*connState),replays:make(map[string]int64),clients:make(map[string]*clientItem),done:make(chan struct{}),auth:func(context.Context,*pb.SendMessageRequest)bool{return true},connectAuth:defaultConnectAuthHandler}
+ r:=&RPC{cfg:c,opts:o,logger:o.logger,handlers:make(map[string]MessageHandler),sessions:make(map[string]*connState),clients:make(map[string]*clientItem),done:make(chan struct{}),auth:func(context.Context,*pb.SendMessageRequest)bool{return true},connectAuth:defaultConnectAuthHandler}
  switch {case o.registry!=nil:r.registry=o.registry
  case o.redis!=nil:r.registry=NewRedisRegistry(o.redis,c.RegistryKey)
  default:if c.Redis.Addr==""{return nil,errors.New("Redis.Addr 不能为空")};r.owned=redis.NewClient(&redis.Options{Addr:c.Redis.Addr,Password:c.Redis.Password,DB:c.Redis.DB});r.registry=NewRedisRegistry(r.owned,c.RegistryKey)}
- if _,ok:=r.registry.(InfoRegistry);!ok&&c.Group!=""{return nil,errors.New("配置 Group 时自定义 Registry 必须实现 InfoRegistry")}
+ if _,ok:=r.registry.(InfoRegistry);!ok&&(c.Group!=""||c.TLSDir!=""||c.RequireTLS){return nil,errors.New("配置 Group 或 TLS 时自定义 Registry 必须实现 InfoRegistry")}
  return r,nil
 }
 
@@ -82,12 +78,18 @@ func(r *RPC)Start()error{
  grpc.KeepaliveParams(keepalive.ServerParameters{Time:30*time.Second,Timeout:10*time.Second}),
  grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime:20*time.Second,PermitWithoutStream:true}),
  }
- if r.opts.serverTLS!=nil{opts=append(opts,grpc.Creds(credentials.NewTLS(r.opts.serverTLS)))}
+ fingerprint:=""
+ if r.cfg.TLSDir!=""{
+  tlsConfig,fp,e:=loadOrCreateTLS(r.cfg.TLSDir,r.cfg.Name)
+  if e!=nil{l.Close();return fmt.Errorf("TLS 初始化失败: %w",e)}
+  fingerprint=fp
+  opts=append(opts,grpc.Creds(credentials.NewTLS(tlsConfig)))
+ }
  s:=grpc.NewServer(opts...);h:=health.NewServer()
  pb.RegisterMessageServiceServer(s,r);healthpb.RegisterHealthServer(s,h)
  h.SetServingStatus("",healthpb.HealthCheckResponse_SERVING)
  ctx,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout);defer cancel()
- info:=ServerInfo{Name:r.cfg.Name,Group:r.cfg.Group,Addr:addr,StartTime:time.Now().UnixMilli()}
+ info:=ServerInfo{Name:r.cfg.Name,Group:r.cfg.Group,Addr:addr,StartTime:time.Now().UnixMilli(),Fingerprint:fingerprint}
  if reg,ok:=r.registry.(InfoRegistry);ok{err=reg.RegisterInfo(ctx,info)}else{err=r.registry.Register(ctx,info.Name,info.Addr)}
  if err!=nil{l.Close();s.Stop();return fmt.Errorf("注册服务器失败: %w",err)}
  r.registered=info
@@ -124,7 +126,7 @@ func(r *RPC)Close()error{
  }
  if l!=nil{_ = l.Close()}
  if started{<-r.done}
- r.authMu.Lock();for _,c:=range r.sessions{c.session.Store(nil)};clear(r.sessions);clear(r.replays);r.authMu.Unlock()
+ r.authMu.Lock();for _,c:=range r.sessions{c.session.Store(nil)};clear(r.sessions);r.authMu.Unlock()
  if r.owned!=nil{out=errors.Join(out,r.owned.Close())};return out
 }
 
@@ -164,31 +166,17 @@ func(r *RPC)SendMessage(ctx context.Context,req *pb.SendMessageRequest)(resp *pb
 }
 func(r *RPC)handshake(ctx context.Context,req *pb.SendMessageRequest)*pb.SendMessageResponse{
  c,_:=ctx.Value(connKey{}).(*connState)
- if c==nil||req.Server==""||!validTime(req.Timestamp)||len(req.Data)>r.cfg.MaxDataBytes+handshakeOverhead(r.aead){return failure(CodeUnauthorized,"无效匹配消息")}
- plaintext,err:=unpackHandshake(r.aead,req.Data,aad(req,"request"));if err!=nil{return failure(CodeUnauthorized,"匹配解码失败: "+err.Error())}
- if len(plaintext)==0||len(plaintext)>r.cfg.MaxDataBytes{return failure(CodeFailed,"匹配消息体为空或过大")}
- // 加密模式保留原有 nonce 防重放；明文模式不提供加密防重放保证。
- r.authMu.Lock()
- if c.closed{r.authMu.Unlock();return failure(CodeUnauthorized,"连接已关闭")}
- if r.aead!=nil{
-  nonce:=string(req.Data[1:1+r.aead.NonceSize()])
-  now:=time.Now().UnixMilli()
-  for n,expires:=range r.replays{if expires<now{delete(r.replays,n)}}
-  if r.replays[nonce]!=0||len(r.replays)>=100000{r.authMu.Unlock();return failure(CodeUnauthorized,"匹配已使用或缓存已满")}
-  r.replays[nonce]=req.Timestamp+60000
- }
- r.authMu.Unlock()
+ if c==nil||req.Server==""||!validTime(req.Timestamp)||req.Sign!=""{return failure(CodeUnauthorized,"无效匹配消息")}
+ if len(req.Data)==0||len(req.Data)>r.cfg.MaxDataBytes{return failure(CodeFailed,"匹配消息体为空或过大")}
  r.handlerMu.RLock();auth:=r.auth;r.handlerMu.RUnlock()
- authReq:=&pb.SendMessageRequest{Server:req.Server,Timestamp:req.Timestamp,Event:req.Event,Data:plaintext,Sign:req.Sign}
- if !auth(ctx,authReq){return failure(CodeUnauthorized,"外部认证失败")}
+ if !auth(ctx,req){return failure(CodeUnauthorized,"外部认证失败")}
  sign,err:=randomSign();if err!=nil{return failure(CodeFailed,"生成 sign 失败")}
- data,err:=packHandshake(r.aead,[]byte(sign),aad(req,"response"));if err!=nil{return failure(CodeFailed,"加密响应失败")}
  r.authMu.Lock();defer r.authMu.Unlock()
  if c.closed||ctx.Err()!=nil{return failure(CodeUnauthorized,"连接已关闭")}
  if old:=c.session.Load();old!=nil&&r.sessions[old.name]==c{delete(r.sessions,old.name)}
  if old:=r.sessions[req.Server];old!=nil&&old!=c{old.session.Store(nil)}
  c.session.Store(&session{name:req.Server,sign:sign});r.sessions[req.Server]=c
- return &pb.SendMessageResponse{Code:CodeSuccess,Msg:"ok",Data:data}
+ return &pb.SendMessageResponse{Code:CodeSuccess,Msg:"ok",Data:[]byte(sign)}
 }
 func failure(code int32,msg string)*pb.SendMessageResponse{return &pb.SendMessageResponse{Code:code,Msg:msg}}
 // ResData 将业务响应编码为 JSON。

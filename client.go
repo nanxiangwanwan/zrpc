@@ -13,8 +13,6 @@ import (
  "google.golang.org/grpc"
  "google.golang.org/grpc/codes"
  "google.golang.org/grpc/connectivity"
- "google.golang.org/grpc/credentials"
- "google.golang.org/grpc/credentials/insecure"
  "google.golang.org/grpc/keepalive"
  "google.golang.org/grpc/status"
 )
@@ -35,12 +33,13 @@ func(r *RPC)getClient(ctx context.Context,name string)(*clientItem,error){
  if r.clientsClosed{r.clientMu.Unlock();return nil,errors.New("RPC 已关闭")}
  if item:=r.clients[name];item!=nil{r.clientMu.Unlock();return item,nil}
  r.clientMu.Unlock()
- addr,err:=r.registry.Get(ctx,name);if err!=nil{return nil,err}
+ info,err:=r.lookupServer(ctx,name);if err!=nil{return nil,err}
+ creds,err:=peerCredentials(info.Fingerprint,r.cfg.RequireTLS);if err!=nil{return nil,err}
+ addr:=info.Addr
  r.clientMu.Lock();defer r.clientMu.Unlock()
  if r.clientsClosed{return nil,errors.New("RPC 已关闭")}
  if item:=r.clients[name];item!=nil{return item,nil}
  statsHandler:=&clientStats{}
- creds:=credentials.TransportCredentials(insecure.NewCredentials());if r.opts.clientTLS!=nil{creds=credentials.NewTLS(r.opts.clientTLS)}
  wire:=r.cfg.MaxDataBytes+64*1024
  conn,err:=grpc.NewClient(addr,grpc.WithTransportCredentials(creds),grpc.WithStatsHandler(statsHandler),grpc.WithDisableRetry(),grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(wire),grpc.MaxCallRecvMsgSize(wire)),grpc.WithKeepaliveParams(keepalive.ClientParameters{Time:30*time.Second,Timeout:10*time.Second,PermitWithoutStream:true}))
  if err!=nil{return nil,err}
@@ -67,13 +66,12 @@ func(r *RPC)authenticate(ctx context.Context,server string,item *clientItem)(str
  data,err:=generateConnectAuth(handler,server);if err!=nil{return "",err}
  if len(data)==0{return "",errors.New("匹配消息体不能为空")}
  if len(data)>r.cfg.MaxDataBytes{return "",errors.New("匹配消息体过大")}
- req:=&pb.SendMessageRequest{Server:r.cfg.Name,Timestamp:time.Now().UnixMilli(),Event:EventHandshake}
- encoded,err:=packHandshake(r.aead,data,aad(req,"request"));if err!=nil{return "",err};req.Data=encoded
+ req:=&pb.SendMessageRequest{Server:r.cfg.Name,Timestamp:time.Now().UnixMilli(),Event:EventHandshake,Data:data}
  resp,err:=item.client.SendMessage(ctx,req);if err!=nil{return "",err}
  if resp.Code!=CodeSuccess{return "",fmt.Errorf("匹配失败: %s",resp.Msg)}
- sign,err:=unpackHandshake(r.aead,resp.Data,aad(req,"response"));if err!=nil||len(sign)==0{return "",errors.New("无效匹配响应")}
+ sign:=string(resp.Data);if !validSign(sign){return "",errors.New("无效匹配响应")}
  if epoch!=item.stats.epoch.Load(){return "",errors.New("认证期间连接发生变化")}
- item.sign=string(sign);item.epoch=epoch
+ item.sign=sign;item.epoch=epoch
  return item.sign,nil
 }
 func(item *clientItem)invalidate(sign string){item.mu.Lock();if item.sign==sign{item.sign=""};item.mu.Unlock()}
@@ -131,7 +129,15 @@ func(r *RPC)GetServerNamesByGroup(group string)([]string,error){
 // GetServerInfo 根据名称查询注册信息。
 func(r *RPC)GetServerInfo(name string)(*ServerInfo,error){
  ctx,cancel:=context.WithTimeout(context.Background(),r.cfg.SendTimeout);defer cancel()
- if reg,ok:=r.registry.(InfoRegistry);ok{info,err:=reg.GetInfo(ctx,name);if err!=nil{return nil,err};return &info,nil}
+ return r.lookupServer(ctx,name)
+}
+
+func(r *RPC)lookupServer(ctx context.Context,name string)(*ServerInfo,error){
+ if reg,ok:=r.registry.(InfoRegistry);ok{
+  info,err:=reg.GetInfo(ctx,name);if err!=nil{return nil,err}
+  if info.Name!=name||info.Addr==""{return nil,errors.New("服务器注册信息无效")}
+  return &info,nil
+ }
  addr,err:=r.registry.Get(ctx,name);if err!=nil{return nil,err};return &ServerInfo{Name:name,Addr:addr},nil
 }
 func(r *RPC)Ping(server string)(Pong,error){

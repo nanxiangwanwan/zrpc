@@ -18,6 +18,7 @@ type ServerInfo struct {
  Group string `json:"group"`
  Addr string `json:"addr"`
  StartTime int64 `json:"startTime"`
+ Fingerprint string `json:"fingerprint"` // SHA-256 证书指纹，空表示明文
 }
 
 // Registry 服务发现接口。自定义旧实现可继续用于不分组的服务。

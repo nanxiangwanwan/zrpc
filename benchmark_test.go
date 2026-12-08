@@ -20,7 +20,7 @@ func BenchmarkThroughput(b *testing.B) {
    b.Run(fmt.Sprintf("bytes=%d/concurrency=%d",size,concurrency),func(b *testing.B){
     registry:=NewMemoryRegistry()
     newNode:=func(name string)*RPC{
-     r,err:=New(Config{Name:name,Addr:"127.0.0.1:0",AESKey:[]byte("0123456789abcdef"),SendTimeout:10*time.Second},WithRegistry(registry))
+     r,err:=New(Config{Name:name,Addr:"127.0.0.1:0",SendTimeout:10*time.Second},WithRegistry(registry))
      if err!=nil{b.Fatal(err)}
      b.Cleanup(func(){if err:=r.Close();err!=nil{b.Error(err)}})
      if err:=r.Start();err!=nil{b.Fatal(err)}

@@ -16,7 +16,8 @@ rpc, err := zrpc.New(zrpc.Config{
     Group: "game", // 可选
     Addr: "0.0.0.0:1122",
     Redis: &zrpc.RedisConfig{Addr: "127.0.0.1:6379", DB: 0},
-    // AESKey: []byte("0123456789abcdef"), // 可选，生产环境从安全配置读取
+    // TLSDir: "./cert/game", // 可选，自动生成及加载证书
+    // RequireTLS: true, // 可选，禁止连接未启用 TLS 的目标
 })
 if err != nil { panic(err) }
 rpc.OnConnectAuth(func(server string) []byte {
@@ -45,7 +46,7 @@ defer rpc.Close()
 Addr 优先；端口 0 自动分配。Addr 为空时，PortRange（例如 10000-10100）选择局域网 IPv4 和可用端口。
 0.0.0.0 或 :: 监听时自动注册局域网 IPv4。
 AdvertiseAddr 可覆盖注册地址，端口 0 使用实际监听端口。公网 NAT 端口映射须自行配置。
-Redis 默认 Hash zrpc:servers，字段为服务器名称，值为 JSON（name、group、addr、startTime，时间为 Unix 毫秒）。新版可以读取旧纯地址记录（组为空、启动时间为 0）；旧版无法读取新版 JSON，请协调升级。旧自定义 Registry 仍可用于不分组服务，但不提供组及启动时间；完整信息请实现 InfoRegistry。
+Redis 默认 Hash zrpc:servers，字段为服务器名称，值为 JSON（name、group、addr、startTime、fingerprint，时间为 Unix 毫秒）。新版可以读取旧纯地址记录（组为空、启动时间为 0）；旧版无法读取新版 JSON，请协调升级。旧自定义 Registry 仍可用于不分组服务，但不提供组及启动时间；完整信息请实现 InfoRegistry。
 
 ## 通信
 
@@ -64,7 +65,7 @@ CodeUnauthorized=2 保留给认证层，业务不能返回此错误码。
 ## 服务组与 Ping
 
 ```go
-servers, err := rpc.GetServers() // []ServerInfo: Name, Group, Addr, StartTime
+servers, err := rpc.GetServers() // []ServerInfo: Name, Group, Addr, StartTime, Fingerprint
 names, err := rpc.GetServerNamesByGroup("game") // 名称排序
 info, err := rpc.GetServerInfo("game-1")
 
@@ -82,13 +83,22 @@ Group 默认空字符串；不存在的组返回空列表。Ping 每次创建独
 ## 认证规则
 
 1. 新连接调用 OnConnectAuth(server) 生成非空匹配数据，默认 []byte("connect")；外部证明封装在 data 中。
-2. AESKey 可为空（明文），非空时为 16、24、32 字节，使用 AES-GCM。双方模式及密钥必须一致，不降级；匹配帧首字节标记模式，不改变 Protobuf 字段。加密模式校验 nonce 防重放，明文模式不提供此保证。
-3. 服务端解码并检查非空数据、时间窗口后调用 OnAuth（默认 true，不内置 RSA），生成 32 字节随机 sign，按相同模式返回；客户端自动保存。
+2. 认证 data 原样发送，不再使用内部 AES；目标启用 TLS 时，认证和全部业务消息由 gRPC TLS 保护。
+3. 服务端检查非空数据、时间窗口后调用 OnAuth（默认 true，不内置 RSA），生成 32 字节随机 sign 并返回；客户端自动保存。
 4. 后续业务消息只做当前连接的 sign 与 server 比较，不查询 Redis、不重复 AES/RSA。
 5. 同名服务器新认证使旧令牌失效；ConnEnd 释放连接级会话。断网依靠 gRPC Keepalive 检测。
 6. 仅在认证层明确拒绝、业务尚未执行时可重新匹配并重发一次。未知执行结果绝不自动重发。
-7. 公网必须使用可信 TLS（WithTLS），并配置外部身份验证；默认 true 不构成独立身份验证。
-   普通业务消息不额外加密，非 TLS 传输会暴露数据及令牌。
+7. 公网必须启用 TLS 并配置外部身份验证；默认 true 不构成独立身份验证。非 TLS 传输会暴露数据及令牌。认证数据的应用层防重放由业务认证实现负责。
+
+## 自动 TLS
+
+配置 TLSDir（每个服务实例独立目录）即可在 Start 时自动生成 ECDSA P-256 私钥和自签名证书，分别保存在 server.key、server.crt。证书有效期一年，启动时距离到期不足 30 天会使用原私钥自动续签。运行期间不热更新证书。证书丢失但私钥存在时可重新签发；私钥缺失但证书存在、证书损坏或身份不匹配时启动失败，不自动覆盖。
+
+Redis 只记录公开的 SHA-256 完整证书指纹（64 位十六进制字符串），不会记录私钥。客户端首次连接时根据目标记录决定使用 TLS 1.3 或明文，并严格核对收到的证书指纹、有效期、用途。TLS 失败不降级。RequireTLS=true 禁止出站连接明文目标；TLSDir 仅决定本机入站监听方式。不需要 CA 或人工生成命令。
+
+Redis/InfoRegistry 是信任来源，必须限制写权限、保护访问链路和凭据；如果注册中心被篡改，指纹验证不再可靠。证书只认证服务端，客户端身份由 OnAuth 验证（不是 mTLS）。旧版 Registry 不支持 TLS 元数据。
+
+AESKey 与 WithTLS 已移除，由 TLSDir/RequireTLS 替代。匹配协议内部编码不兼容旧版，升级时请同步升级通信两端。证书轮换或服务器重启后，旧客户端连接失效时重新获取注册信息。
 
 ## 第一版限制
 
@@ -96,7 +106,7 @@ Group 默认空字符串；不存在的组返回空列表。Ping 每次创建独
 - 以服务器名称作为唯一逻辑身份，不支持多个同名实例同时保持认证。
 - 自动重连后由下一次发送触发认证；连接不可用时下次调用重新解析地址。
 - 未实现异步队列、广播、负载均衡、自动业务重试。
-- TLS 证书及 AES 密钥分发由使用方负责。
+- 证书在启动时自动管理，长期运行超过有效期需要安排重启续签；暂未实现热更新。
 
 ## 开发测试
 
