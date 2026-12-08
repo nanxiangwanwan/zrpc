@@ -1,0 +1,18 @@
+syntax = "proto3";
+package message;
+option go_package = "github.com/nanxiangwanwan/zrpc/pb";
+service MessageService {
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+}
+message SendMessageRequest {
+  string server = 1; // 来源服务器
+  int64 timestamp = 2; // Unix 毫秒
+  string event = 3; // 事件名称
+  bytes data = 4; // 原始消息体
+  string sign = 5; // 会话令牌
+}
+message SendMessageResponse {
+  int32 code = 1;
+  string msg = 2;
+  bytes data = 3;
+}

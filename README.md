@@ -1,0 +1,87 @@
+# zrpc 1.0.0
+
+独立 Go gRPC 事件通信库。参考原 RPC 模块的功能，重新实现，不依赖任何业务框架。Go 1.24。
+
+## 安装
+
+```bash
+go get github.com/nanxiangwanwan/zrpc
+```
+
+## 启动
+
+```go
+rpc, err := zrpc.New(zrpc.Config{
+    Name: "game",
+    Addr: "0.0.0.0:1122",
+    Redis: &zrpc.RedisConfig{Addr: "127.0.0.1:6379", DB: 0},
+    AESKey: []byte("0123456789abcdef"), // 仅示例，生产环境从安全配置读取
+})
+if err != nil { panic(err) }
+rpc.OnAuth(func(ctx context.Context, req *pb.SendMessageRequest) bool {
+    // 外部自行验证 RSA、白名单等；不注册时默认 true。
+    return true
+})
+if err := rpc.On("hello", func(ctx context.Context, req *pb.SendMessageRequest) (*pb.SendMessageResponse, error) {
+    return &pb.SendMessageResponse{Code: zrpc.CodeSuccess, Data: req.Data}, nil
+}); err != nil { panic(err) }
+if err := rpc.Start(); err != nil { panic(err) }
+defer rpc.Close()
+// 按业务生命周期保持进程运行
+```
+
+导入 context、github.com/nanxiangwanwan/zrpc 和 github.com/nanxiangwanwan/zrpc/pb。
+
+已有 Redis 客户端：删除 Config.Redis，使用 zrpc.WithRedisClient(client)。
+自定义服务发现：使用 zrpc.WithRegistry(registry)，例如进程内测试 NewMemoryRegistry()。
+三种方式互斥。
+
+## 地址
+
+Addr 优先；端口 0 自动分配。Addr 为空时，PortRange（例如 10000-10100）选择局域网 IPv4 和可用端口。
+0.0.0.0 或 :: 监听时自动注册局域网 IPv4。
+AdvertiseAddr 可覆盖注册地址，端口 0 使用实际监听端口。公网 NAT 端口映射须自行配置。
+Redis 默认 Hash zrpc:servers，名称映射到地址。
+
+## 通信
+
+```go
+result := rpc.Send("game", "hello", []byte("hello"))
+if result.Code == zrpc.CodeSuccess {
+    fmt.Println(string(result.Data))
+}
+```
+
+SendContext 支持取消；Send 默认超时 10 秒。data 可为字符串、JSON、Protobuf 或其他二进制。
+GetServers、Ping、PingAll、Disconnect 提供服务检测及主动断线。
+系统事件 _zrpc.handshake、_zrpc.ping 不可覆盖。
+CodeUnauthorized=2 保留给认证层，业务不能返回此错误码。
+
+## 认证规则
+
+1. 新连接先通过 _zrpc.handshake 认证，AES-GCM 加密 AuthData，认证请求的 sign 字段可放 AuthSign（外部证明）。
+2. 通过解密、时间窗口、防重放校验后调用 OnAuth；默认 true，不内置 RSA。
+3. 服务端生成 32 字节随机 sign，加密返回；客户端自动保存。
+4. 后续业务消息只做当前连接的 sign 与 server 比较，不查询 Redis、不重复 AES/RSA。
+5. 同名服务器新认证使旧令牌失效；ConnEnd 释放连接级会话。断网依靠 gRPC Keepalive 检测。
+6. 仅在认证层明确拒绝、业务尚未执行时可重新匹配并重发一次。未知执行结果绝不自动重发。
+7. 公网必须使用可信 TLS（WithTLS），并配置外部身份验证；默认 true 不构成独立身份验证。
+   普通业务消息不额外加密，非 TLS 传输会暴露数据及令牌。
+
+## 第一版限制
+
+- Redis Hash 正常退出时比较地址注销，异常宕机可能留下旧地址；暂未实现注册租约和 TTL。
+- 以服务器名称作为唯一逻辑身份，不支持多个同名实例同时保持认证。
+- 自动重连后由下一次发送触发认证；连接不可用时下次调用重新解析地址。
+- 未实现异步队列、广播、负载均衡、自动业务重试。
+- TLS 证书及 AES 密钥分发由使用方负责。
+
+## 开发测试
+
+```bash
+go mod tidy
+go test -race ./...
+go vet ./...
+```
+
+协议源码位于 pb/message.proto，修改协议应使用 protoc 重新生成 Go 文件。
