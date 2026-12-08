@@ -37,10 +37,13 @@ jobs:
           go version
           lscpu
           free -m
+          ulimit -n
       - name: Resolve dependencies
         run: go mod tidy
       - name: Unit tests and race detector
         run: go test -race -count=1 ./...
+      - name: Static analysis
+        run: go vet ./...
       - name: Throughput benchmark (plaintext and mTLS)
         shell: bash
         run: |
@@ -50,22 +53,19 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          go test -run '^
+          go test -run '^$' -bench '^BenchmarkNewConnections$' -benchtime=2000x -count=3 -benchmem -timeout=12m . | tee connections.txt
+      - name: Publish summary
         if: always()
         shell: bash
         run: |
-          if test -f benchmark.txt; then
-            echo '### RPC throughput (success/s; mean_us; failed_pct)' >> "$GITHUB_STEP_SUMMARY"
-            echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
-            cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
-            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if test -f connections.txt; then
-            echo '### New connection authentication (connections/s; mean_us; p95_us; p99_us; failed_pct)' >> "$GITHUB_STEP_SUMMARY"
-            echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
-            cat connections.txt >> "$GITHUB_STEP_SUMMARY"
-            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          for file in benchmark.txt connections.txt; do
+            if test -f "$file"; then
+              echo "### $file" >> "$GITHUB_STEP_SUMMARY"
+              echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+              cat "$file" >> "$GITHUB_STEP_SUMMARY"
+              echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -73,37 +73,4 @@ jobs:
           path: |
             benchmark.txt
             connections.txt
-          if-no-files-found: ignore
- -bench '^BenchmarkNewConnections
-        if: always()
-        shell: bash
-        run: |
-          if test -f benchmark.txt; then
-            echo '### RPC throughput (success/s; mean_us; failed_pct)' >> "$GITHUB_STEP_SUMMARY"
-            echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
-            cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
-            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: zrpc-throughput
-          path: benchmark.txt
-          if-no-files-found: ignore
- -benchtime=2000x -count=3 -benchmem -timeout=12m . | tee connections.txt
-      - name: Publish summary
-        if: always()
-        shell: bash
-        run: |
-          if test -f benchmark.txt; then
-            echo '### RPC throughput (success/s; mean_us; failed_pct)' >> "$GITHUB_STEP_SUMMARY"
-            echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
-            cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
-            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: zrpc-throughput
-          path: benchmark.txt
           if-no-files-found: ignore
