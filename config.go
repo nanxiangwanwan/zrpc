@@ -24,7 +24,7 @@ const (
  EventPing = "_zrpc.ping"
 )
 
-// Config 定义单个 RPC 实例的配置。TLSDir 非空启用双向 TLS，空时本机监听明文 gRPC。
+// Config 定义单个 RPC 实例的配置。TLS 为 true 时启用双向 TLS，false 时使用明文 gRPC。
 type Config struct {
  Name string
  Group string // 可选服务器组
@@ -32,8 +32,7 @@ type Config struct {
  PortRange string
  AdvertiseAddr string
  Redis *RedisConfig
- TLSDir string // 可选，独立的本机双向 TLS 证书目录，启动时自动生成或加载
- RequireTLS bool // 可选，禁止出站连接无证书指纹的服务器
+ TLS bool // 启用双向 TLS，并禁止出站明文连接；证书及私钥仅在内存中生成
  SendTimeout time.Duration
  MaxDataBytes int
  RegistryKey string
@@ -63,7 +62,6 @@ func normalize(c Config)(Config,error){
  c.Name=strings.TrimSpace(c.Name);c.Group=strings.TrimSpace(c.Group); c.Addr=strings.TrimSpace(c.Addr);c.PortRange=strings.TrimSpace(c.PortRange);c.AdvertiseAddr=strings.TrimSpace(c.AdvertiseAddr)
  if c.Name==""{return c,errors.New("服务器名称不能为空")}
  if c.Addr==""&&c.PortRange==""{return c,errors.New("必须配置 Addr 或 PortRange")}
- c.TLSDir=strings.TrimSpace(c.TLSDir)
  if c.SendTimeout<=0{c.SendTimeout=10*time.Second}
  if c.MaxDataBytes<=0{c.MaxDataBytes=1024*1024}
  if c.MaxDataBytes>64*1024*1024{return c,fmt.Errorf("MaxDataBytes 不能超过 64MB")}

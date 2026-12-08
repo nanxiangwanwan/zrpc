@@ -65,7 +65,7 @@ func New(c Config,opts ...Option)(*RPC,error){
  switch {case o.registry!=nil:r.registry=o.registry
  case o.redis!=nil:r.registry=NewRedisRegistry(o.redis,c.RegistryKey)
  default:if c.Redis.Addr==""{return nil,errors.New("Redis.Addr 不能为空")};r.owned=redis.NewClient(&redis.Options{Addr:c.Redis.Addr,Password:c.Redis.Password,DB:c.Redis.DB});r.registry=NewRedisRegistry(r.owned,c.RegistryKey)}
- if _,ok:=r.registry.(InfoRegistry);!ok&&(c.Group!=""||c.TLSDir!=""||c.RequireTLS){return nil,errors.New("配置 Group 或 TLS 时自定义 Registry 必须实现 InfoRegistry")}
+ if _,ok:=r.registry.(InfoRegistry);!ok&&(c.Group!=""||c.TLS){return nil,errors.New("配置 Group 或 TLS 时自定义 Registry 必须实现 InfoRegistry")}
  return r,nil
 }
 
@@ -82,8 +82,8 @@ func(r *RPC)Start()error{
  }
  fingerprint:=""
  var localCertificate *tls.Certificate
- if r.cfg.TLSDir!=""{
-  tlsConfig,fp,e:=loadOrCreateTLS(r.cfg.TLSDir,r.cfg.Name)
+ if r.cfg.TLS{
+  tlsConfig,fp,e:=newTLSIdentity(r.cfg.Name)
   if e!=nil{l.Close();return fmt.Errorf("TLS 初始化失败: %w",e)}
   fingerprint=fp
   localCertificate=&tlsConfig.Certificates[0]
@@ -173,7 +173,7 @@ func(r *RPC)handshake(ctx context.Context,req *pb.SendMessageRequest)*pb.SendMes
  c,_:=ctx.Value(connKey{}).(*connState)
  if c==nil||req.Server==""||!validTime(req.Timestamp)||req.Sign!=""{return failure(CodeUnauthorized,"无效匹配消息")}
  if len(req.Data)==0||len(req.Data)>r.cfg.MaxDataBytes{return failure(CodeFailed,"匹配消息体为空或过大")}
- if r.cfg.TLSDir!=""&&!verifyTLSCaller(ctx,req.Server){return failure(CodeUnauthorized,"客户端证书身份与服务器名称不一致")}
+ if r.cfg.TLS&&!verifyTLSCaller(ctx,req.Server){return failure(CodeUnauthorized,"客户端证书身份与服务器名称不一致")}
  r.handlerMu.RLock();auth:=r.auth;r.handlerMu.RUnlock()
  if !auth(ctx,req){return failure(CodeUnauthorized,"外部认证失败")}
  sign,err:=randomSign();if err!=nil{return failure(CodeFailed,"生成 sign 失败")}

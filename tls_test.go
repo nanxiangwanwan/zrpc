@@ -5,8 +5,6 @@ import (
  "crypto/tls"
  "crypto/x509"
  "sync/atomic"
- "os"
- "path/filepath"
  "strings"
  "testing"
  "time"
@@ -18,37 +16,30 @@ import (
 )
 
 func TestTLSAutoCertificates(t *testing.T){
- dir:=t.TempDir()
- cfg,fp,e:=loadOrCreateTLS(dir,"node");if e!=nil{t.Fatal(e)}
- cert,e:=x509.ParseCertificate(cfg.Certificates[0].Certificate[0]);if e!=nil||!hasCertUsage(cert,x509.ExtKeyUsageClientAuth)||!hasCertUsage(cert,x509.ExtKeyUsageServerAuth){t.Fatal("certificate must support both roles") }
- if len(fp)!=64{t.Fatal(fp)}
- _,again,e:=loadOrCreateTLS(dir,"node");if e!=nil||again!=fp{t.Fatalf("certificate not reused: %s %v",again,e)}
- keyPath:=filepath.Join(dir,"server.key")
- info,e:=os.Stat(keyPath);if e!=nil||info.Mode().Perm()!=0600{t.Fatalf("key permissions: %v %v",info,e)}
- if _,_,e:=loadOrCreateTLS(dir,"another");e==nil{t.Fatal("shared certificate directory accepted")}
- _,other,e:=loadOrCreateTLS(t.TempDir(),"node");if e!=nil||other==fp{t.Fatalf("duplicate certificate: %s %v",other,e)}
- if e:=os.Remove(keyPath);e!=nil{t.Fatal(e)}
- if _,_,e:=loadOrCreateTLS(dir,"node");e==nil{t.Fatal("missing key accepted")}
+ cfg,fp,e:=newTLSIdentity("node");if e!=nil{t.Fatal(e)}
+ cert,e:=x509.ParseCertificate(cfg.Certificates[0].Certificate[0]);if e!=nil||!hasCertUsage(cert,x509.ExtKeyUsageClientAuth)||!hasCertUsage(cert,x509.ExtKeyUsageServerAuth){t.Fatal("certificate must support both roles")}
+ if len(fp)!=64||cert.Subject.CommonName!="node"||cfg.Certificates[0].PrivateKey==nil{t.Fatal("invalid identity")}
+ _,other,e:=newTLSIdentity("node");if e!=nil||other==fp{t.Fatalf("certificate reused: %s %v",other,e)}
+ if _,_,e:=newTLSIdentity("");e==nil{t.Fatal("empty name accepted")}
 }
 
 func TestTLSRegistryConnections(t *testing.T){
  reg:=NewMemoryRegistry()
- start:=func(name,dir string,require bool)*RPC{
-  r,e:=New(Config{Name:name,Addr:"127.0.0.1:0",TLSDir:dir,RequireTLS:require,SendTimeout:800*time.Millisecond},WithRegistry(reg));if e!=nil{t.Fatal(e)}
+ start:=func(name string,enabled bool)*RPC{
+  r,e:=New(Config{Name:name,Addr:"127.0.0.1:0",TLS:enabled,SendTimeout:800*time.Millisecond},WithRegistry(reg));if e!=nil{t.Fatal(e)}
   if e=r.Start();e!=nil{t.Fatal(e)}
   t.Cleanup(func(){_ = r.Close()});return r
  }
- a:=start("a",t.TempDir(),false)
- b:=start("b",t.TempDir(),false)
- plain:=start("plain","",false)
- strict:=start("strict",t.TempDir(),true)
+ a:=start("a",true)
+ b:=start("b",true)
+ plain:=start("plain",false)
  ai,e:=a.GetServerInfo("a");if e!=nil||len(ai.Fingerprint)!=64{t.Fatalf("a: %v %v",ai,e)}
  bi,e:=a.GetServerInfo("b");if e!=nil||len(bi.Fingerprint)!=64||bi.Fingerprint==ai.Fingerprint{t.Fatalf("b: %v %v",bi,e)}
  pi,e:=a.GetServerInfo("plain");if e!=nil||pi.Fingerprint!=""{t.Fatalf("plain: %v %v",pi,e)}
- for _,pair:=range []struct{from *RPC;to string}{{a,"b"},{b,"a"},{a,"plain"},{strict,"b"},{plain,"plain"}}{
+ for _,pair:=range []struct{from *RPC;to string}{{a,"b"},{b,"a"},{plain,"plain"}}{
   p,e:=pair.from.Ping(pair.to);if e!=nil||p.Time==0{t.Fatalf("ping %s to %s: %v %v",pair.from.cfg.Name,pair.to,p,e)}
  }
- if _,e:=strict.Ping("plain");e==nil{t.Fatal("RequireTLS permitted plaintext")}
+ if _,e:=a.Ping("plain");e==nil{t.Fatal("TLS permitted plaintext")}
  if _,e:=plain.Ping("b");e==nil{t.Fatal("client without TLS certificate accepted")}
  a.Disconnect("b")
  bad:=*bi;bad.Fingerprint=strings.Repeat("0",64)
@@ -64,7 +55,7 @@ func TestTLSRegistryConnections(t *testing.T){
 func TestMutualTLSRejectsImpersonation(t *testing.T){
  reg:=NewMemoryRegistry()
  start:=func(name string)*RPC{
-  r,e:=New(Config{Name:name,Addr:"127.0.0.1:0",TLSDir:t.TempDir(),SendTimeout:time.Second},WithRegistry(reg));if e!=nil{t.Fatal(e)}
+  r,e:=New(Config{Name:name,Addr:"127.0.0.1:0",TLS:true,SendTimeout:time.Second},WithRegistry(reg));if e!=nil{t.Fatal(e)}
   if e=r.Start();e!=nil{t.Fatal(e)}
   t.Cleanup(func(){_ = r.Close()});return r
  }
@@ -86,11 +77,11 @@ func TestMutualTLSRejectsImpersonation(t *testing.T){
  resp,e=rawHandshake(creds,"a");if e!=nil||resp.Code!=CodeUnauthorized{t.Fatalf("external rejection ignored: %v %v",resp,e)}
  b.OnAuth(nil)
  // TLS peer presenting a self-signed but unregistered certificate.
- rogue,_,e:=loadOrCreateTLS(t.TempDir(),"rogue");if e!=nil{t.Fatal(e)}
+ rogue,_,e:=newTLSIdentity("rogue");if e!=nil{t.Fatal(e)}
  rogueCreds,e:=peerCredentials("b",bi.Fingerprint,true,&rogue.Certificates[0]);if e!=nil{t.Fatal(e)}
  if _,e:=rawHandshake(rogueCreds,"rogue");e==nil{t.Fatal("unregistered TLS client accepted")}
  // A different key with the same registered name must also be rejected.
- forged,_,e:=loadOrCreateTLS(t.TempDir(),"a");if e!=nil{t.Fatal(e)}
+ forged,_,e:=newTLSIdentity("a");if e!=nil{t.Fatal(e)}
  forgedCreds,e:=peerCredentials("b",bi.Fingerprint,true,&forged.Certificates[0]);if e!=nil{t.Fatal(e)}
  if _,e:=rawHandshake(forgedCreds,"a");e==nil{t.Fatal("forged certificate accepted")}
  // A client without a certificate cannot use the protected server.
@@ -110,7 +101,7 @@ func(r *countingTLSRegistry)GetInfo(ctx context.Context,name string)(ServerInfo,
 func TestMutualTLSRegistryOnlyOnConnect(t *testing.T){
  reg:=&countingTLSRegistry{MemoryRegistry:NewMemoryRegistry()}
  start:=func(name string)*RPC{
-  r,e:=New(Config{Name:name,Addr:"127.0.0.1:0",TLSDir:t.TempDir(),RequireTLS:true},WithRegistry(reg));if e!=nil{t.Fatal(e)}
+  r,e:=New(Config{Name:name,Addr:"127.0.0.1:0",TLS:true},WithRegistry(reg));if e!=nil{t.Fatal(e)}
   if e=r.Start();e!=nil{t.Fatal(e)}
   t.Cleanup(func(){_ = r.Close()});return r
  }
@@ -122,4 +113,24 @@ func TestMutualTLSRegistryOnlyOnConnect(t *testing.T){
  a.Disconnect("b")
  if _,e:=a.Ping("b");e!=nil{t.Fatal(e)}
  if reg.reads.Load()!=reads+2{t.Fatal("reconnection did not verify both identities")}
+}
+
+func TestTLSRestartRefreshesFingerprint(t *testing.T){
+ reg:=NewMemoryRegistry()
+ start:=func(name,addr string)*RPC{
+  r,e:=New(Config{Name:name,Addr:addr,TLS:true,SendTimeout:2*time.Second},WithRegistry(reg));if e!=nil{t.Fatal(e)}
+  if e=r.Start();e!=nil{t.Fatal(e)}
+  t.Cleanup(func(){_ = r.Close()});return r
+ }
+ a:=start("a","127.0.0.1:0")
+ b:=start("b","127.0.0.1:0")
+ if _,e:=a.Ping("b");e!=nil{t.Fatal(e)}
+ old,e:=a.GetServerInfo("b");if e!=nil{t.Fatal(e)}
+ a.clientMu.Lock();item:=a.clients["b"];a.clientMu.Unlock()
+ if e:=b.Close();e!=nil{t.Fatal(e)}
+ fresh:=start("b",old.Addr)
+ info,e:=a.GetServerInfo("b");if e!=nil||info.Fingerprint==old.Fingerprint||info.Addr!=fresh.Addr(){t.Fatalf("identity not refreshed: %v %v",info,e)}
+ deadline:=time.Now().Add(2*time.Second)
+ for !item.stats.disconnected.Load(){if time.Now().After(deadline){t.Fatal("old transport not disconnected")};time.Sleep(5*time.Millisecond)}
+ if _,e:=a.Ping("b");e!=nil{t.Fatalf("new fingerprint not discovered: %v",e)}
 }

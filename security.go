@@ -29,9 +29,9 @@ func(h serverStats)HandleConn(ctx context.Context,event stats.ConnStats){
 func(serverStats)TagRPC(ctx context.Context,_ *stats.RPCTagInfo)context.Context{return ctx}
 func(serverStats)HandleRPC(context.Context,stats.RPCStats){}
 
-type clientStats struct { epoch atomic.Uint64 }
+type clientStats struct { epoch atomic.Uint64; disconnected atomic.Bool }
 func(*clientStats)TagConn(ctx context.Context,_ *stats.ConnTagInfo)context.Context{return ctx}
-func(h *clientStats)HandleConn(_ context.Context,e stats.ConnStats){switch e.(type){case *stats.ConnBegin,*stats.ConnEnd:h.epoch.Add(1)}}
+func(h *clientStats)HandleConn(_ context.Context,e stats.ConnStats){switch e.(type){case *stats.ConnBegin:h.epoch.Add(1);case *stats.ConnEnd:h.disconnected.Store(true);h.epoch.Add(1)}}
 func(*clientStats)TagRPC(ctx context.Context,_ *stats.RPCTagInfo)context.Context{return ctx}
 func(*clientStats)HandleRPC(context.Context,stats.RPCStats){}
 
