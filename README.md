@@ -34,6 +34,117 @@ defer rpc.Close()
 自定义服务发现：使用 zrpc.WithRegistry(registry)，例如进程内测试 NewMemoryRegistry()。
 三种方式互斥。
 
+## 复用项目已有的 Redis 客户端（推荐已有 Redis 的项目使用）
+
+如果业务项目已经初始化了 go-redis v9 客户端，不需要再创建一套 Redis 连接池。将已有客户端传入 WithRedisClient，Config.Redis 保持 nil。
+
+以下是完整可运行的示例（把 redis.NewClient 部分替换为项目现有实例即可）：
+
+```go
+package main
+
+import (
+    "context"
+    "log"
+    "os"
+    "os/signal"
+    "syscall"
+
+    "github.com/redis/go-redis/v9"
+    "github.com/nanxiangwanwan/zrpc"
+    "github.com/nanxiangwanwan/zrpc/pb"
+)
+
+func main() {
+    // 项目已有 Redis 实例时，直接使用它，不要再次创建。
+    redisClient := redis.NewClient(&redis.Options{
+        Addr: "127.0.0.1:6379",
+        Password: "",
+        DB: 0,
+    })
+    defer redisClient.Close() // 由业务项目负责关闭 Redis。
+
+    rpc, err := zrpc.New(zrpc.Config{
+        Name: "game-1",
+        Group: "game",
+        Addr: "0.0.0.0:8001",
+        TLS: true,
+    }, zrpc.WithRedisClient(redisClient))
+    if err != nil {
+        log.Print(err)
+        return
+    }
+    // 先关闭 RPC 再关闭 Redis，确保正常注销。
+    defer func() {
+        if err := rpc.Close(); err != nil {
+            log.Printf("RPC 关闭失败: %v", err)
+        }
+    }()
+
+    if err := rpc.On("hello", func(ctx context.Context, req *pb.SendMessageRequest) (*pb.SendMessageResponse, error) {
+        return &pb.SendMessageResponse{Code: zrpc.CodeSuccess, Data: req.Data}, nil
+    }); err != nil {
+        log.Print(err)
+        return
+    }
+
+    if err := rpc.Start(); err != nil {
+        log.Printf("RPC 启动失败: %v", err)
+        return
+    }
+
+    log.Printf("RPC 监听地址: %s，注册地址: %s", rpc.Addr(), rpc.AdvertiseAddr())
+
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    defer stop()
+    <-ctx.Done()
+}
+```
+
+注意：
+
+- WithRedisClient 接收 redis.UniversalClient，例如 *redis.Client 或 *redis.ClusterClient。
+- Config.Redis、WithRedisClient、WithRegistry 必须且只能选择一种。
+- RPC.Close() 自动关闭 RPC 连接、服务并清理本机 Redis 注册，但不会关闭外部 Redis 客户端。
+- 外部 Redis 客户端的连接池、重试参数和生命周期由业务项目管理。
+- 使用 Config.Redis 时则由 zrpc 创建、管理并关闭 Redis 客户端。
+- 同一通信集群必须使用相同的 Redis 注册数据空间（Redis、DB、RegistryKey）。
+
+## Config 完整配置说明
+
+| 字段 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| Name | 是 | 无 | 服务器唯一名称，例如 game-1。同一注册 Hash 内已有同名记录则启动失败，Group 不影响唯一性。 |
+| Group | 否 | 空字符串 | 逻辑分组，例如 game，供 GetServerNamesByGroup 查询。 |
+| Addr | 二选一 | 空字符串 | 本机监听 IP:端口。非空时忽略 PortRange；端口 0 由系统分配。 |
+| PortRange | 二选一 | 空字符串 | Addr 为空时自动选择局域网 IPv4 和范围内可用端口，如 10000-10100。 |
+| AdvertiseAddr | 否 | 自动推导 | 其他服务器实际连接的注册地址，不改变监听地址。端口 0 使用实际监听端口。 |
+| Redis | 三选一 | nil | 内部创建 Redis 的配置；已有实例通过 WithRedisClient 传入，自定义注册中心通过 WithRegistry 传入。 |
+| TLS | 否 | false | true 启用双向 TLS 1.3，自动生成内存证书并拒绝明文连接；双方需一致。 |
+| SendTimeout | 否 | 10 秒 | 单次发送超时上限，包含服务发现、连接认证、请求处理；内部注册等操作也使用此配置。使用 Go time.Duration，例如 3*time.Second。非正数使用默认值。 |
+| MaxDataBytes | 否 | 1 MiB | 单条请求或响应 Data 字段最大字节数；最大 64 MiB，非正数使用默认值。 |
+| RegistryKey | 否 | zrpc:servers | Redis 注册 Hash 键名。不同环境可使用不同键名；同一通信集群必须一致。 |
+
+### RedisConfig 子配置
+
+| 字段 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| Addr | 是 | 无 | Redis 的 IP 或域名加端口，例如 127.0.0.1:6379。 |
+| Password | 否 | 空字符串 | Redis 密码。无密码时留空。 |
+| DB | 否 | 0 | Redis 数据库编号。 |
+
+### 地址配置场景
+
+| 场景 | 配置示例 | 说明 |
+| --- | --- | --- |
+| 固定端口 | Addr: "0.0.0.0:8001" | 监听所有 IPv4 网卡，自动注册局域网 IP 和 8001 端口。 |
+| 本机测试 | Addr: "127.0.0.1:8001" | 只监听本机回环地址，其他机器无法直接连接。 |
+| 自动端口 | Addr: "0.0.0.0:0" | 由系统选择端口，并注册实际端口。 |
+| 端口范围 | PortRange: "10000-10100" | Addr 留空，按顺序选取可用端口并绑定局域网 IPv4。 |
+| 多网卡或 NAT | Addr: "0.0.0.0:8001", AdvertiseAddr: "10.0.0.8:9001" | 注册指定外部可达地址；需自行保证网络及端口映射可达。 |
+
+普通部署只需要 Name、Addr（或 PortRange）以及一种 Redis/Registry 接入方式。Group、AdvertiseAddr、SendTimeout、MaxDataBytes、RegistryKey 均可省略；推荐显式开启 TLS。
+
 ## 地址
 
 Addr 优先；端口 0 自动分配。Addr 为空时，PortRange（例如 10000-10100）选择局域网 IPv4 和可用端口。
